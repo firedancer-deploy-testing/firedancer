@@ -468,8 +468,9 @@ fd_bundle_txn_sz_valid( ulong txn_sz ) {
 }
 
 static inline ulong
-fd_bundle_tile_cr_avail( fd_bundle_tile_t const * ctx ) {
-  return ctx->stem->cr_avail[ ctx->verify_out.idx ];
+fd_bundle_tile_cr_avail( fd_bundle_tile_t const * ctx,
+                         ulong                    cr_reserve ) {
+  return fd_ulong_sat_sub( ctx->stem->cr_avail[ ctx->verify_out.idx ], cr_reserve );
 }
 
 /* Publishes a transaction to the verify tiles.  Assumes the caller
@@ -480,6 +481,9 @@ fd_bundle_tile_cr_avail( fd_bundle_tile_t const * ctx ) {
 static void
 fd_bundle_tile_publish_txn( fd_bundle_tile_t *          ctx,
                             fd_bundle_builder_t const * builder,
+                            ulong                       slot,
+                            int                         atomic,
+                            int                         max_slot,
                             void const *                txn,
                             ulong                       txn_sz,  /* <=FD_TXN_MTU */
                             uint                        source_ipv4,
@@ -496,7 +500,10 @@ fd_bundle_tile_publish_txn( fd_bundle_tile_t *          ctx,
     .block_engine = {
       .bundle_id      = is_bundle ? ctx->bundle_seq : 0UL,
       .bundle_txn_cnt = is_bundle ? bundle_txn_cnt : 1UL,
+      .slot           = is_bundle ? slot : 0UL,
       .commission     = is_bundle ? builder->commission : (uchar)0,
+      .atomic         = is_bundle ? (uchar)atomic : (uchar)0,
+      .max_slot       = is_bundle ? (uchar)max_slot : (uchar)0,
     },
   };
   if( is_bundle ) fd_memcpy( txnm->block_engine.commission_pubkey, builder->pubkey, 32UL );
@@ -510,24 +517,7 @@ fd_bundle_tile_publish_txn( fd_bundle_tile_t *          ctx,
   ctx->metrics.txn_received_cnt++;
 }
 
-/* Stack-local bundle accumulator.  Decoders push transactions pointing
-   into the message being decoded and publish on completion; a bundle
-   that is too large, has an invalid transaction, or hits backpressure
-   is dropped whole. */
-
-struct fd_bundle_batch {
-  ulong txn_cnt;     /* transactions seen, including dropped ones */
-  uchar invalid : 1; /* dropped on publish */
-  struct {
-    void const * data; /* in the message being decoded */
-    ulong        data_sz;
-    uint         source_ipv4;
-  } txn[ FD_BUNDLE_CLIENT_MAX_TXN_PER_BUNDLE ];
-};
-
-typedef struct fd_bundle_batch fd_bundle_batch_t;
-
-static void
+void
 fd_bundle_batch_push( fd_bundle_batch_t * batch,
                       void const *        txn,
                       ulong               txn_sz,
@@ -543,25 +533,28 @@ fd_bundle_batch_push( fd_bundle_batch_t * batch,
   batch->txn[ idx ].source_ipv4 = source_ipv4;
 }
 
-static void
+ulong
 fd_bundle_batch_publish( fd_bundle_tile_t *          ctx,
                          fd_bundle_builder_t const * builder,
-                         fd_bundle_batch_t const *   batch ) {
+                         fd_bundle_batch_t const *   batch,
+                         ulong                       slot,
+                         ulong                       cr_reserve ) {
   ulong n = batch->txn_cnt;
-  if( FD_UNLIKELY( !n ) ) return;
+  if( FD_UNLIKELY( !n ) ) return 0UL;
   if( FD_UNLIKELY( batch->invalid || n>FD_BUNDLE_CLIENT_MAX_TXN_PER_BUNDLE ) ) {
     FD_LOG_DEBUG(( "Dropping a bundle with %lu transactions", n ));
-    return;
+    return 0UL;
   }
-  if( FD_UNLIKELY( fd_bundle_tile_cr_avail( ctx )<n ) ) {
+  if( FD_UNLIKELY( fd_bundle_tile_cr_avail( ctx, cr_reserve )<n ) ) {
     ctx->metrics.backpressure_drop_cnt += n;
-    return;
+    return 0UL;
   }
   ctx->bundle_seq = fd_ulong_max( ctx->bundle_seq+1UL, 1UL );
   for( ulong i=0UL; i<n; i++ ) {
-    fd_bundle_tile_publish_txn( ctx, builder, batch->txn[ i ].data, batch->txn[ i ].data_sz, batch->txn[ i ].source_ipv4, n );
+    fd_bundle_tile_publish_txn( ctx, builder, slot, batch->atomic, batch->max_slot, batch->txn[ i ].data, batch->txn[ i ].data_sz, batch->txn[ i ].source_ipv4, n );
   }
   ctx->metrics.bundle_received_cnt++;
+  return ctx->bundle_seq;
 }
 
 /* Protobuf decoders for Jito packet/bundle/fee messages **************/
@@ -678,7 +671,7 @@ static int
 fd_bundle_client_handle_bundle( fd_bundle_client_t * client,
                                 fd_pb_inbuf_t        in ) {
   fd_bundle_tile_t * ctx   = client->grpc.ctx;
-  fd_bundle_batch_t  batch = {0};
+  fd_bundle_batch_t  batch = { .atomic = 1 };
   long ts = 0L;
 
   while( fd_pb_inbuf_sz( &in ) ) {
@@ -706,7 +699,7 @@ fd_bundle_client_handle_bundle( fd_bundle_client_t * client,
     if( FD_UNLIKELY( !fd_pb_tlv_skip( &in, tlv ) ) ) return 0;
   }
 
-  fd_bundle_batch_publish( ctx, &client->builder, &batch );
+  fd_bundle_batch_publish( ctx, &client->builder, &batch, 0UL, 0UL );
   fd_bundle_client_sample_rx_delay( ctx, ts );
   return 1;
 }
@@ -753,16 +746,17 @@ fail:
 
 static void
 fd_bundle_client_handle_packet( fd_bundle_tile_t *         ctx,
-                                fd_bundle_packet_t const * packet ) {
+                                fd_bundle_packet_t const * packet,
+                                ulong                      cr_reserve ) {
   if( FD_UNLIKELY( !fd_bundle_txn_sz_valid( packet->data_sz ) ) ) {
     FD_LOG_WARNING(( "Bundle server delivered a %lu byte packet, ignoring", packet->data_sz ));
     return;
   }
-  if( FD_UNLIKELY( !fd_bundle_tile_cr_avail( ctx ) ) ) {
+  if( FD_UNLIKELY( !fd_bundle_tile_cr_avail( ctx, cr_reserve ) ) ) {
     ctx->metrics.backpressure_drop_cnt++;
     return;
   }
-  fd_bundle_tile_publish_txn( ctx, NULL, packet->data, packet->data_sz, fd_bundle_packet_ip4( packet, 0U ), 0UL );
+  fd_bundle_tile_publish_txn( ctx, NULL, 0UL, 0, 0, packet->data, packet->data_sz, fd_bundle_packet_ip4( packet, 0U ), 0UL );
   ctx->metrics.packet_received_cnt++;
 }
 
@@ -794,7 +788,7 @@ fd_bundle_client_handle_packet_batch( fd_bundle_tile_t * ctx,
           fd_bundle_packet_t packet[1];
           if( FD_UNLIKELY( !fd_pb_tlv_submsg( batch, batch_tlv, sub ) ) ) goto fail;
           if( FD_UNLIKELY( !fd_bundle_client_decode_packet( *sub, packet ) ) ) goto fail;
-          fd_bundle_client_handle_packet( ctx, packet );
+          fd_bundle_client_handle_packet( ctx, packet, 0UL );
         }
         if( FD_UNLIKELY( !fd_pb_tlv_skip( batch, batch_tlv ) ) ) goto fail;
       }
@@ -814,7 +808,7 @@ fail:
   FD_LOG_WARNING(( "Protobuf decode of (block_engine.SubscribePacketsResponse) failed" ));
 }
 
-static int
+int
 fd_bundle_client_set_builder( fd_bundle_tile_t *    ctx,
                               fd_bundle_builder_t * builder,
                               char const *          pubkey,
