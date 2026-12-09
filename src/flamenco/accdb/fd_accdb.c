@@ -89,6 +89,7 @@ typedef struct fd_accdb_fork fd_accdb_fork_t;
 
 struct __attribute__((aligned(FD_ACCDB_ALIGN))) fd_accdb_private {
   int fd;
+  int spill_fd; /* snapshot spill file, -1 if none (fd_accdb_set_spill_fd) */
 
   int acquire_state;
 
@@ -330,6 +331,7 @@ fd_accdb_new( void *              ljoin,
   uchar * _bounce         = compaction ? FD_SCRATCH_ALLOC_APPEND( l2, FD_ACCDB_ALIGN, FD_ACCDB_BOUNCE_SZ ) : NULL;
 
   accdb->fd = fd;
+  accdb->spill_fd = -1;
   accdb->acquire_state = FD_ACCDB_ACQUIRE_STATE_IDLE;
   accdb->sleep         = sleep;
   accdb->sleep_tile_id = sleep_tile_id;
@@ -788,6 +790,7 @@ fd_accdb_join_readonly( void *             ljoin,
   void * _local_fork_pool = FD_SCRATCH_ALLOC_APPEND( l2, alignof(fd_accdb_fork_t), max_live_slots*sizeof(fd_accdb_fork_t) );
 
   accdb->fd    = fd_ro;
+  accdb->spill_fd = -1;
   accdb->acquire_state = FD_ACCDB_ACQUIRE_STATE_IDLE;
   accdb->shmem = shmem;
   FD_TEST( acc_pool_join( accdb->acc_pool_join, shmem->acc_pool, _acc_pool_ele, max_accounts ) );
@@ -1702,45 +1705,43 @@ acc_unlink( fd_accdb_t * accdb,
   accdb->metrics->accounts_deleted++;
 }
 
-/* Snapshot keeps.
+/* Snapshot spill.
 
    A full snapshot of root generation snap_gen holds, per account, the
    newest version with key.generation<=snap_gen (tombstones excepted).
    Rooting keeps going while it is produced, and rooting a version
    normally frees the older version it supersedes.  If the snapshot
-   still needs that version, it is kept instead: left linked on its
-   chain, behind the newer one, until the producer has emitted it.
+   still needs that version (snap_needs), rooting must leave a way for
+   the producer to find it:
 
-   Regular readers never see a kept version: they stop at the newer
-   rooted version ahead of it (versions are prepended).  Snapshot
-   readers skip versions newer than snap_gen (snap_lookup), and lookups
-   by disk offset (the producer's disk scan, compaction) find kept
-   versions like any other.
+   - Spill (the usual case, once the producer's disk scan has captured
+     its partitions).  The version's record is on disk, in a partition
+     the scan reads and has not taken yet.  Rooting appends the record's
+     file offset to the partition's spill block and frees the version
+     right away.  The record stays put: compaction holds partitions the
+     scan has not finished (background_compact).  The scan takes a
+     partition's offsets before reading it (fd_accdb_shmem_snap_take)
+     and emits the records at those offsets along with the ones the
+     index claims (fd_backup_disk.h).  Full blocks go to the spill file
+     (FD_ACCDB_FD_SPILL, O_DIRECT, 8 B per offset): memory stays fixed,
+     and nothing waits.
 
-   Freeing is a handshake on one bit per version, the visit bit.  Both
-   rooting (when it supersedes a needed version) and the producer (once
-   it emitted one) visit it (fd_accdb_snap_visit); whichever finds it
-   already visited is second and frees it: rooting directly
-   (keep_or_free), snapzp by sending it to this tile over its
-   snapzp_accdb link (fd_accdb_snap_free_kept), as only this tile
-   unlinks.
+   - Keep (otherwise: the cache pass is still running, the record is
+     only in a cache line, or its partition was taken).  The version
+     stays linked on its chain behind the newer one until DONE.  Regular
+     readers never see it: they stop at the newer rooted version ahead
+     of it.  At most one version per account is ever kept, and the scan
+     or the cache pass emits it like any other.
 
-   The bit is never cleared.  Instead the value meaning "visited" flips
-   every snapshot (snap_visit), and every version is set to the
-   unvisited value of the next snapshot as it is rooted (root_level,
-   snapshot load).  So a version rooted at any time enters a snapshot
-   unvisited, and one visited by only one party (emitted but never
-   superseded) reads as unvisited again to the next snapshot.  That
-   requires each version to be visited at most once per party per
-   snapshot, and only versions the snapshot emits (no tombstones, full
-   snapshots only: incrementals hold the root).
+   The producer marks each version it emits (the visit bit, flipped per
+   snapshot by snap_visit), so rooting frees an already emitted version
+   without spilling or keeping it.  Rooting marks every version it roots
+   with the next snapshot's "not yet" value (root_level, snapshot load),
+   so each snapshot starts with every rooted version unvisited.
 
    A rooted tombstone is normally unlinked as it is rooted.  With a kept
    version behind it, that would make the kept version visible again,
-   so the tombstone stays until the kept version goes (free_kept).
-
-   At DONE, anything still kept (the producer missed a version: a bug or
-   an aborted snapshot) is swept (keeps_sweep). */
+   so the tombstone stays until DONE frees both (keeps_sweep). */
 
 static inline uint
 chain_idx( fd_accdb_t *  accdb,
@@ -1768,26 +1769,24 @@ snap_lookup( fd_accdb_t *  accdb,
   return NULL;
 }
 
-/* mark_unvisited sets rooted version m's visit bit to the next
-   snapshot's unvisited value (the running one's visited value, or with
-   none running, the value the next will consider unvisited: the same). */
-
-static inline void
-mark_unvisited( fd_accdb_t *         accdb,
-                fd_accdb_accmeta_t * m ) {
-  ulong bit = FD_ACCDB_DATA( 0U, FD_ACCDB_SIZE_VISIT_BIT );
-  if( accdb->shmem->snap_visit ) FD_ATOMIC_FETCH_AND_OR ( &m->data,  bit );
-  else                           FD_ATOMIC_FETCH_AND_AND( &m->data, ~bit );
-}
-
-/* snap_kept returns 1 if version m (behind another rooted version of
-   its account) is one the running snapshot needs, i.e. kept. */
+/* snap_needs returns 1 if the running full snapshot holds version m
+   and has not emitted it yet. */
 
 static inline int
-snap_kept( fd_accdb_t *               accdb,
+snap_needs( fd_accdb_shmem_t const *   shmem,
+            fd_accdb_accmeta_t const * m ) {
+  return shmem->snap_gen!=UINT_MAX && m->key.generation<=shmem->snap_gen && m->lamports &&
+         !fd_accdb_snap_visited( m, shmem->snap_visit );
+}
+
+/* snap_kept returns 1 if version m, behind another rooted version of
+   its account, is one the running snapshot holds, i.e. an earlier
+   level kept it (only kept versions are left behind a rooted one). */
+
+static inline int
+snap_kept( fd_accdb_shmem_t const *   shmem,
            fd_accdb_accmeta_t const * m ) {
-  uint snap_gen = accdb->shmem->snap_gen;
-  return snap_gen!=UINT_MAX && m->key.generation<=snap_gen && m->lamports;
+  return shmem->snap_gen!=UINT_MAX && m->key.generation<=shmem->snap_gen && m->lamports;
 }
 
 static inline void
@@ -1796,6 +1795,79 @@ acc_free( fd_accdb_t * accdb,
           uint         acc_idx ) {
   acc_unlink( accdb, map_idx, acc_idx );
   deferred_acc_append( accdb, acc_idx );
+}
+
+/* spill_write writes partition p's full spill block to the spill file
+   (O_DIRECT, so the page cache stays the accdb's) and empties it.
+   Returns 0 if the spill file is full. */
+
+static int
+spill_write( fd_accdb_t * accdb,
+             ulong        p,
+             ulong        state ) {
+  fd_accdb_shmem_t * shmem = accdb->shmem;
+  ulong              blk   = shmem->spill_blk_cnt;
+  if( FD_UNLIKELY( blk>=FD_ACCDB_SPILL_FILE_MAX/FD_ACCDB_SPILL_BLK_SZ ) ) return 0;
+
+  /* Allocate ahead, a chunk at a time, and never shrink: later
+     snapshots overwrite written blocks, so no extent conversions. */
+  if( FD_UNLIKELY( blk>=shmem->spill_blk_fal ) ) {
+    ulong chunk = 16384UL; /* 64 MiB */
+    if( FD_UNLIKELY( fallocate( accdb->spill_fd, 0, (long)( shmem->spill_blk_fal*FD_ACCDB_SPILL_BLK_SZ ), (long)( chunk*FD_ACCDB_SPILL_BLK_SZ ) ) ) ) {
+      FD_LOG_WARNING(( "fallocate(snapshot spill file) failed (%d-%s)", errno, fd_io_strerror( errno ) ));
+      return 0;
+    }
+    shmem->spill_blk_fal += chunk;
+  }
+
+  /* O_DIRECT: an aligned copy (one writer, the accdb tile) */
+  static fd_accdb_spill_blk_t out __attribute__((aligned(FD_ACCDB_SPILL_BLK_SZ)));
+  fd_memcpy( out.off, fd_accdb_shmem_spill_buf( shmem, p )->off, sizeof(out.off) );
+  out.prev = FD_ACCDB_SPILL_HEAD( state );
+  out.cnt  = FD_ACCDB_SPILL_CNT ( state );
+  long wsz = pwrite( accdb->spill_fd, &out, FD_ACCDB_SPILL_BLK_SZ, (long)( blk*FD_ACCDB_SPILL_BLK_SZ ) );
+  if( FD_UNLIKELY( wsz!=(long)FD_ACCDB_SPILL_BLK_SZ ) ) {
+    FD_LOG_ERR(( "pwrite(snapshot spill file) failed (%d-%s)", errno, fd_io_strerror( errno ) ));
+  }
+  shmem->spill_blk_cnt = blk+1UL;
+  return 1;
+}
+
+/* snap_spill hands version m's record to the disk scan by file offset
+   ("Snapshot spill").  Returns 1 if spilled (m may be freed), 0 if m
+   must be kept instead. */
+
+static int
+snap_spill( fd_accdb_t *               accdb,
+            fd_accdb_accmeta_t const * m ) {
+  fd_accdb_shmem_t * shmem = accdb->shmem;
+  if( FD_UNLIKELY( accdb->spill_fd<0 ) ) return 0;                          /* no spill file */
+  ulong off = fd_accdb_acc_offset( m );
+  if( FD_UNLIKELY( !FD_ACCDB_OFF_CLEAN( off ) ) ) return 0;                  /* only in a line */
+  ulong p = off/shmem->partition_sz;
+  if( off-p*shmem->partition_sz >= ( (ulong)FD_VOLATILE_CONST( shmem->snap_cap_sz[ p ] )<<12 ) ) return 0; /* scan does not read it (or not captured yet) */
+  if( FD_UNLIKELY( shmem->spill_part_cnt[ p ]>=FD_ACCDB_SPILL_PART_MAX ) ) return 0;                    /* more than the scan sorts */
+
+  ulong state = FD_VOLATILE_CONST( shmem->spill_state[ p ] );
+  uint  cnt   = FD_ACCDB_SPILL_CNT( state );
+  if( FD_UNLIKELY( cnt==FD_ACCDB_SPILL_TAKEN ) ) return 0;                  /* scan took the partition */
+  if( FD_UNLIKELY( cnt==FD_ACCDB_SPILL_BLK_MAX ) ) {
+    if( FD_UNLIKELY( !spill_write( accdb, p, state ) ) ) return 0;          /* spill file full */
+    ulong next = FD_ACCDB_SPILL_STATE( shmem->spill_blk_cnt, 0U );          /* the block just written, +1 */
+    if( FD_UNLIKELY( FD_ATOMIC_CAS( &shmem->spill_state[ p ], state, next )!=state ) ) return 0; /* taken meanwhile: its offsets went with it */
+    state = next;
+    cnt   = 0U;
+  }
+
+  /* The entry, then publish it with the count.  If the scan took the
+     partition meanwhile (the CAS fails), it did not see the entry: keep
+     the version, the scan finds it by index entry. */
+  fd_accdb_shmem_spill_buf( shmem, p )->off[ cnt ] = off;
+  FD_COMPILER_MFENCE();
+  if( FD_UNLIKELY( FD_ATOMIC_CAS( &shmem->spill_state[ p ], state, state+1UL )!=state ) ) return 0;
+  shmem->spill_part_cnt[ p ]++;
+  shmem->spill_cnt++;
+  return 1;
 }
 
 /* keep_or_free retires version acc_idx (on chain map_idx), which
@@ -1808,75 +1880,66 @@ keep_or_free( fd_accdb_t * accdb,
               uint         acc_idx ) {
   fd_accdb_shmem_t *   shmem = accdb->shmem;
   fd_accdb_accmeta_t * m     = &accdb->acc_pool[ acc_idx ];
-  int needed = shmem->snap_gen!=UINT_MAX && m->key.generation<=shmem->snap_gen && m->lamports;
-  if( FD_LIKELY( !needed ) ) { acc_free( accdb, map_idx, acc_idx ); return 0; }
-
-  if( fd_accdb_snap_visit( m, shmem->snap_visit ) ) { acc_free( accdb, map_idx, acc_idx ); return 0; } /* already emitted */
+  if( FD_LIKELY( !snap_needs( shmem, m ) || snap_spill( accdb, m ) ) ) {
+    acc_free( accdb, map_idx, acc_idx );
+    return 0;
+  }
   shmem->keep_cnt++;
   return 1;
 }
 
-/* free_kept frees kept version acc_idx, then the rooted tombstone that
-   was shadowing it, if no other kept version is left behind it. */
+/* keeps_sweep frees, once the producer is done, every version kept for
+   the snapshot and the rooted tombstones left to shadow one.  A kept
+   version is a rooted one behind a newer rooted version of its account.
+   Scans the whole index, so only if anything was kept.
 
-static void
-free_kept( fd_accdb_t * accdb,
-           uint         acc_idx ) {
-  fd_accdb_shmem_t *   shmem = accdb->shmem;
-  fd_accdb_accmeta_t * meta  = &accdb->acc_pool[ acc_idx ];
-  uint                 map   = chain_idx( accdb, meta->key.pubkey );
-  FD_TEST( shmem->keep_cnt );
-  shmem->keep_cnt--;
-  acc_free( accdb, map, acc_idx );
-
-  /* The newest rooted version of the account ahead of it */
-  uint root_gen = accdb->fork_pool[ shmem->root_fork_id.val ].shmem->generation;
-  uint tomb     = UINT_MAX;
-  for( uint a=accdb->acc_map[ map ]; a!=UINT_MAX; a=accdb->acc_pool[ a ].map.next ) {
-    fd_accdb_accmeta_t const * m = &accdb->acc_pool[ a ];
-    if( m->key.generation>root_gen || memcmp( m->key.pubkey, meta->key.pubkey, 32UL ) ) continue;
-    if( tomb==UINT_MAX ) {
-      if( m->lamports ) return; /* live: nothing shadowed */
-      tomb = a;
-    } else if( m->key.generation<=shmem->snap_gen && m->lamports ) {
-      return;                   /* still shadows another kept version */
-    }
-  }
-  if( tomb!=UINT_MAX ) acc_free( accdb, map, tomb );
-}
-
-/* keeps_sweep frees every version still kept once the producer is done
-   (only if it missed some).  Scans the whole pool: a kept version is a
-   linked one at or below snap_gen that a newer rooted version shadows. */
+   On each chain, an unshadowed rooted tombstone with rooted versions
+   of its account behind it goes together with them (freeing either
+   first would make the other look legitimate); then any remaining
+   shadowed rooted version goes.  Each free restarts the chain walk. */
 
 static void
 keeps_sweep( fd_accdb_t * accdb ) {
   fd_accdb_shmem_t * shmem = accdb->shmem;
   if( FD_LIKELY( !shmem->keep_cnt ) ) return;
-  FD_LOG_WARNING(( "snapshot left %lu superseded versions unemitted, sweeping", shmem->keep_cnt ));
-  uint root_gen = accdb->fork_pool[ shmem->root_fork_id.val ].shmem->generation;
+  uint  root_gen  = accdb->fork_pool[ shmem->root_fork_id.val ].shmem->generation;
   ulong chain_cnt = shmem->chain_cnt;
-  for( ulong c=0UL; c<chain_cnt && shmem->keep_cnt; c++ ) {
-    /* On each chain, a rooted version behind a newer rooted version of
-       the same account is kept */
-    for( uint a=accdb->acc_map[ c ]; a!=UINT_MAX; ) {
-      fd_accdb_accmeta_t const * m    = &accdb->acc_pool[ a ];
-      uint                       next = m->map.next;
+  for( ulong c=0UL; c<chain_cnt; c++ ) {
+  restart:
+    for( uint a=accdb->acc_map[ c ]; a!=UINT_MAX; a=accdb->acc_pool[ a ].map.next ) {
+      fd_accdb_accmeta_t const * m = &accdb->acc_pool[ a ];
+      if( m->key.generation>root_gen ) continue;
+
       int shadowed = 0;
       for( uint b=accdb->acc_map[ c ]; b!=a; b=accdb->acc_pool[ b ].map.next ) {
         fd_accdb_accmeta_t const * n = &accdb->acc_pool[ b ];
         shadowed |= n->key.generation<=root_gen && !memcmp( n->key.pubkey, m->key.pubkey, 32UL );
       }
-      if( m->key.generation<=shmem->snap_gen && m->lamports && shadowed ) free_kept( accdb, a );
-      a = next;
+      if( shadowed ) { acc_free( accdb, (uint)c, a ); goto restart; }
+      if( m->lamports ) continue; /* the live version */
+
+      /* A rooted tombstone: free what it shadows, then it */
+      int shadows = 0;
+      for( uint b=m->map.next; b!=UINT_MAX; ) {
+        fd_accdb_accmeta_t const * n    = &accdb->acc_pool[ b ];
+        uint                       next = n->map.next;
+        if( n->key.generation<=root_gen && !memcmp( n->key.pubkey, m->key.pubkey, 32UL ) ) {
+          acc_free( accdb, (uint)c, b );
+          shadows = 1;
+        }
+        b = next;
+      }
+      if( shadows ) { acc_free( accdb, (uint)c, a ); goto restart; }
     }
   }
-  FD_TEST( !shmem->keep_cnt );
+  shmem->keep_cnt = 0UL;
 }
 
 /* keeps_full returns 1 if rooting should wait for the snapshot to end
    rather than keep more: the pool might not fit another level of
-   commits on top of what is kept. */
+   commits on top of what is kept.  A last resort: with the spill file,
+   versions are only kept while the cache pass runs, while their record
+   is only in a cache line, or past the spill limits. */
 
 static int
 keeps_full( fd_accdb_t * accdb ) {
@@ -1884,6 +1947,32 @@ keeps_full( fd_accdb_t * accdb ) {
   if( FD_LIKELY( shmem->snap_gen==UINT_MAX ) ) return 0;
   ulong total = FD_VOLATILE_CONST( shmem->shmetrics->accounts_total );
   return total+2UL*shmem->max_account_writes_per_slot>acc_pool_ele_max( accdb->acc_pool_join );
+}
+
+/* snap_begin starts a full snapshot of the applied root (runs between
+   request passes). */
+
+static void
+snap_begin( fd_accdb_t * accdb ) {
+  fd_accdb_shmem_t * shmem = accdb->shmem;
+  FD_TEST( shmem->snap_gen==UINT_MAX );
+  fd_accdb_shmem_snap_reset( shmem );
+  /* Every rooted version holds the old value: unvisited now */
+  FD_VOLATILE( shmem->snap_visit ) = !shmem->snap_visit;
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( shmem->snap_gen ) = accdb->fork_pool[ shmem->root_fork_id.val ].shmem->generation;
+  FD_COMPILER_MFENCE();
+}
+
+/* snap_end frees what was kept, as a batch of its own. */
+
+static void
+snap_end( fd_accdb_t * accdb ) {
+  fd_accdb_shmem_t * shmem = accdb->shmem;
+  FD_LOG_INFO(( "snapshot spill: %lu superseded versions spilled (%lu spill blocks), %lu kept in the index",
+                shmem->spill_cnt, shmem->spill_blk_cnt, shmem->keep_cnt ));
+  keeps_sweep( accdb );
+  FD_VOLATILE( shmem->snap_gen ) = UINT_MAX;
 }
 
 /* fork_slot_defer chains a retired fork pool slot onto the deferred
@@ -2063,7 +2152,7 @@ root_level( fd_accdb_t *       accdb,
         uint                 new_acc_idx = accs[ off+w ];
         fd_accdb_accmeta_t * new_acc     = &accdb->acc_pool[ new_acc_idx ];
         uint acc_map_idx = map_idxs[ w ];
-        mark_unvisited( accdb, new_acc ); /* enters the next snapshot unvisited */
+        fd_accdb_snap_visit( new_acc, accdb->shmem->snap_visit ); /* enters the next snapshot unvisited */
 
         delta_insert( accdb, new_acc->key.pubkey );
 
@@ -2082,8 +2171,7 @@ root_level( fd_accdb_t *       accdb,
 #endif
         /* Retire the older versions.  A rooted one behind another
            rooted one was kept for the running snapshot by an earlier
-           level ("Snapshot keeps"), and rooting visited it already: it
-           stays.  (Without a snapshot running, nothing is kept.) */
+           level ("Snapshot spill"): it stays until DONE. */
         int  kept   = 0;
         int  behind = 0; /* passed an older rooted version already */
         uint acc    = FD_VOLATILE_CONST( new_acc->map.next );
@@ -2092,9 +2180,8 @@ root_level( fd_accdb_t *       accdb,
           uint next = FD_VOLATILE_CONST( cur_acc->map.next );
           if( FD_LIKELY( (cur_acc->key.generation<=parent_fork->shmem->generation || descends_set_test( fork->descends, fd_accdb_acc_fork_id(cur_acc) ) ) && !memcmp( new_acc->key.pubkey, cur_acc->key.pubkey, 32UL ) ) ) {
             fd_racesan_hook( "accdb_advance:pre_unlink" );
-            int prev_kept = behind && snap_kept( accdb, cur_acc );
-            if( FD_UNLIKELY( prev_kept ) ) kept = 1;
-            else                           kept |= keep_or_free( accdb, acc_map_idx, acc );
+            if( FD_UNLIKELY( behind && snap_kept( accdb->shmem, cur_acc ) ) ) kept = 1; /* an earlier level kept it */
+            else                                                               kept |= keep_or_free( accdb, acc_map_idx, acc );
             behind |= cur_acc->key.generation<=parent_fork->shmem->generation;
           }
           acc = next;
@@ -2104,7 +2191,7 @@ root_level( fd_accdb_t *       accdb,
            account was closed), drop it from the index too: no fork can
            reach it anymore, and keeping it around just wastes a hash
            slot and the disk bytes it occupies. */
-        if( FD_UNLIKELY( new_acc->lamports==0UL && !kept ) ) { /* else shadows a kept version (free_kept) */
+        if( FD_UNLIKELY( new_acc->lamports==0UL && !kept ) ) { /* else shadows a kept version (keeps_sweep) */
           acc_free( accdb, acc_map_idx, new_acc_idx );
         }
       }
@@ -2239,18 +2326,6 @@ retire_batch( fd_accdb_t *    accdb,
   FD_COMPILER_MFENCE();
   FD_VOLATILE( shmem->done.u ) = done.u;
   FD_COMPILER_MFENCE();
-}
-
-int
-fd_accdb_snap_free_kept( fd_accdb_t * accdb,
-                         uint const * acc_idx,
-                         ulong        cnt ) {
-  /* A held batch is released whole, so new frees wait for it */
-  if( FD_UNLIKELY( !background_release( accdb ) ) ) return 0;
-  for( ulong i=0UL; i<cnt; i++ ) free_kept( accdb, acc_idx[ i ] );
-  retire_batch( accdb, accdb->shmem->done );
-  accdb->shmem->emit_done++;
-  return 1;
 }
 
 /* background_requests applies the root and purge requests published
@@ -2399,9 +2474,9 @@ background_compact( fd_accdb_t * accdb,
     return;
   }
 
-  /* The snapshot producer's disk scan finds records by exact offset,
-     so records it has not resolved yet must not move: hold partitions
-     it has not scanned ("Snapshot keeps"). */
+  /* The snapshot producer's disk scan finds records by exact offset
+     (by index entry, or spilled): hold partitions it has not scanned
+     ("Snapshot spill"). */
   if( FD_UNLIKELY( FD_VOLATILE_CONST( accdb->shmem->snap_gen )!=UINT_MAX &&
                    !fd_accdb_shmem_snap_is_scanned( accdb->shmem, partition_pool_idx( accdb->partition_pool, compact ) ) ) ) {
     FD_COMPILER_MFENCE();
@@ -3871,22 +3946,6 @@ delta_is_valid( fd_accdb_shmem_t const * accdb ) {
   return accdb->delta.head < accdb->delta.ele_max;
 }
 
-/* snap_begin starts keeping for a full snapshot of the current root
-   ("Snapshot keeps").  Runs between request passes, so root_fork_id is
-   the applied root. */
-
-static void
-snap_begin( fd_accdb_t * accdb ) {
-  fd_accdb_shmem_t * shmem = accdb->shmem;
-  FD_TEST( !shmem->keep_cnt );
-  /* Every rooted version holds the old visited value: unvisited now */
-  FD_VOLATILE( shmem->snap_visit ) = !shmem->snap_visit;
-  for( ulong i=0UL; i<FD_ACCDB_PARTITION_CNT_MAX/64UL; i++ ) FD_VOLATILE( shmem->snap_scanned[ i ] ) = 0UL;
-  FD_COMPILER_MFENCE();
-  FD_VOLATILE( shmem->snap_gen ) = accdb->fork_pool[ shmem->root_fork_id.val ].shmem->generation;
-  FD_COMPILER_MFENCE();
-}
-
 void
 fd_accdb_background( fd_accdb_t * accdb,
                      int *        charge_busy ) {
@@ -3910,16 +3969,13 @@ fd_accdb_background( fd_accdb_t * accdb,
   if( FD_UNLIKELY( snap_sync!=FD_ACCDB_SNAPSHOT_SYNC_IDLE ) ) {
     switch( snap_sync ) {
     case FD_ACCDB_SNAPSHOT_SYNC_RUNNING:
-      /* rooting keeps what the snapshot needs, compaction holds what it
-         has not scanned (background_compact) */
+      /* rooting spills or keeps what the snapshot needs, compaction
+         holds what it has not scanned (background_compact) */
       break;
     case FD_ACCDB_SNAPSHOT_SYNC_DONE:
-      /* Free what is still kept, as a batch of its own, once every
-         batch the producer sent is freed */
-      if( FD_UNLIKELY( shmem->done.retiring ||
-                       FD_VOLATILE_CONST( shmem->emit_pub )!=shmem->emit_done ) ) { *charge_busy = 1; return; }
-      keeps_sweep( accdb );
-      FD_VOLATILE( shmem->snap_gen ) = UINT_MAX;
+      /* Free what was kept, as a batch of its own */
+      if( FD_UNLIKELY( shmem->done.retiring ) ) { *charge_busy = 1; return; }
+      if( FD_LIKELY( shmem->snap_gen!=UINT_MAX ) ) snap_end( accdb );
       retire_batch( accdb, shmem->done );
       fd_accdb_snapshot_sync_advance( snap_sync_p, FD_ACCDB_SNAPSHOT_SYNC_IDLE );
       *charge_busy = 1;
@@ -4019,6 +4075,12 @@ fd_accdb_cache_class_occupancy( fd_accdb_t * accdb,
     }
     reserved[ c ] = res;
   }
+}
+
+void
+fd_accdb_set_spill_fd( fd_accdb_t * accdb,
+                       int          spill_fd ) {
+  accdb->spill_fd = spill_fd;
 }
 
 void

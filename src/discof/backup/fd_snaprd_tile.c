@@ -4,7 +4,7 @@
 
    It reads the partitions holding data when the scan starts, one
    partition at a time.  Compaction holds a partition until snapmk has
-   resolved all of its records (fd_accdb.c "Snapshot keeps"), so the
+   resolved all of its records (fd_accdb.c "Snapshot spill"), so the
    next partition is the one compaction most likely waits on: being
    compacted, then queued (compaction takes them in queue order), then
    most bytes freed.  The frags of a partition are marked som (first)
@@ -242,6 +242,7 @@ backup_disk_capture( fd_snaprd_t * ctx ) {
     ctx->part[ ctx->part_cnt ].idx = i;
     ctx->part[ ctx->part_cnt ].sz  = sz;
     ctx->part_cnt++;
+    fd_accdb_shmem_snap_capture( ctx->accdb, i, sz ); /* the cache pass is over: rooting may spill here */
     export_total_bytes += sz;
   }
 

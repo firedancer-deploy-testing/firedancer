@@ -484,6 +484,50 @@ test_padding_record_skipped( void ) {
   FD_TEST( !parse->data_sz );
 }
 
+/* Records no index entry claims are emitted if their offset was
+   spilled (FD_BACKUP_ACC_IDX_SPILLED), merged in offset order across
+   batches, without touching the visited set.  An index entry that
+   still claims a spilled offset (rooting is between publishing the
+   offset and unlinking the entry) wins. */
+
+static void
+test_spilled( void ) {
+  env_reset();
+  ulong chain   [ FD_BACKUP_DISK_PARA ];
+  ulong file_off[ FD_BACKUP_DISK_PARA ];
+  uint  want    [ FD_BACKUP_DISK_PARA ];
+  uint  got     [ FD_BACKUP_DISK_PARA ];
+  static ulong spill[ FD_BACKUP_DISK_PARA ];
+  ulong spill_cnt = 0UL;
+  for( ulong i=0UL; i<FD_BACKUP_DISK_PARA; i++ ) {
+    chain   [ i ] = i & (CHAIN_CNT-1UL);
+    file_off[ i ] = 0x40000UL + i*0x100UL;
+    want    [ i ] = UINT_MAX;
+    if( i%4UL==0UL ) {
+      want[ i ] = index_add( (uint)i, chain[ i ], pubkey_n( 600UL+i ), 5U, 1000UL, file_off[ i ] );
+      if( i%8UL==0UL ) spill[ spill_cnt++ ] = file_off[ i ]; /* spilled, entry not unlinked yet */
+    } else if( i%3UL==0UL ) {
+      spill[ spill_cnt++ ] = file_off[ i ];
+      want[ i ] = FD_BACKUP_ACC_IDX_SPILLED;
+    }
+  }
+  parse->spill_off = spill;
+  parse->spill_cnt = spill_cnt;
+  parse->spill_cur = 0UL;
+
+  /* Two batches: the merge cursor carries over */
+  ulong half = FD_BACKUP_DISK_PARA/2UL;
+  fd_snapmk_accparse_lookup( parse, chain,      file_off,      got,      half );
+  fd_snapmk_accparse_lookup( parse, chain+half, file_off+half, got+half, FD_BACKUP_DISK_PARA-half );
+  for( ulong i=0UL; i<FD_BACKUP_DISK_PARA; i++ ) FD_TEST( got[ i ]==want[ i ] );
+  FD_TEST( parse->spill_cur==spill_cnt );
+
+  /* Spilled records left the visited set alone: index claims stick */
+  for( ulong i=0UL; i<FD_BACKUP_DISK_PARA; i+=4UL ) FD_TEST( fd_backup_visited_test( parse->visited_set, i ) );
+  parse->spill_off = NULL;
+  parse->spill_cnt = parse->spill_cur = 0UL;
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -517,6 +561,7 @@ main( int     argc,
   test_full_batch();
   test_keep_derives_chain();
   test_keep_skips_too_new();
+  test_spilled();
   test_prestage_skips_too_new();
   test_scalar_skip_yields_to_batch();
   test_padding_record_skipped();

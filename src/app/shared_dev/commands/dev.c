@@ -119,6 +119,7 @@ run_firedancer_threaded( config_t * config,
   }
 
   initialize_accdb_fd( config );
+  initialize_accdb_spill_fd( config );
   initialize_epoch_credits_fd( config );
   initialize_cost_tracker_fd( config );
   initialize_vote_stakes_fd( config );

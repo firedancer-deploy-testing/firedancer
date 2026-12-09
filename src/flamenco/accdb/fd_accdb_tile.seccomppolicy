@@ -3,7 +3,12 @@
 #
 # accounts_fd: The accounts database writes to a single file on disk to
 #              store account data as not all of can fit in memory.
-uint logfile_fd, uint accounts_fd
+#
+# spill_fd: The snapshot spill file (O_DIRECT).  While a snapshot is
+#           produced, the offsets of account records it holds that
+#           rooting superseded are written here, a 4 KiB block at a
+#           time, for the snapshot producer to read back.
+uint logfile_fd, uint accounts_fd, uint spill_fd
 
 # logging: all log messages are written to a file and/or pipe
 #
@@ -38,8 +43,14 @@ pwritev2: (eq (arg 0) accounts_fd)
 #
 # The accounts database allocates more space from the underlying storage
 # device in 1GiB chunks, as it runs out.
-fallocate: (and (eq (arg 0) accounts_fd)
+#
+# The snapshot spill file is allocated the same way, 64 MiB at a time.
+fallocate: (and (or (eq (arg 0) accounts_fd)
+                    (eq (arg 0) spill_fd))
                 (eq (arg 1) 0))
+
+# snapshot spill: write a block of spilled offsets
+pwrite64: (eq (arg 0) spill_fd)
 
 # startup: sleep until snapshot loaded
 clock_nanosleep: (eq (arg 0) CLOCK_REALTIME)

@@ -119,6 +119,7 @@ fd_accdb_shmem_footprint( ulong max_accounts,
   }
   l = FD_LAYOUT_APPEND( l, alignof(uint),            delta_chain_cnt*sizeof(uint)                            );
   l = FD_LAYOUT_APPEND( l, alignof(fd_accdb_delta_t),max_incremental_accounts*sizeof(fd_accdb_delta_t)       );
+  l = FD_LAYOUT_APPEND( l, alignof(fd_accdb_spill_blk_t), partition_cnt*sizeof(fd_accdb_spill_blk_t)          );
   return FD_LAYOUT_FINI( l, FD_ACCDB_SHMEM_ALIGN );
 }
 
@@ -297,6 +298,7 @@ fd_accdb_shmem_new( void * shmem,
   }
   void * _delta_map  = FD_SCRATCH_ALLOC_APPEND( l, alignof(uint),             delta_chain_cnt*sizeof(uint)                      );
   void * _delta_pool = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_accdb_delta_t), max_incremental_accounts*sizeof(fd_accdb_delta_t) );
+  void * _spill_buf  = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_accdb_spill_blk_t), partition_cnt*sizeof(fd_accdb_spill_blk_t)    );
 
   fd_memset( _acc_map, 0xFF, chain_cnt*sizeof(uint) );
 
@@ -399,9 +401,10 @@ fd_accdb_shmem_new( void * shmem,
 
   accdb->epoch          = 1UL;
   accdb->snapshot_sync  = FD_ACCDB_SNAPSHOT_SYNC_IDLE;
+  accdb->spill_buf_off  = (ulong)_spill_buf - (ulong)shmem;
+  accdb->spill_blk_fal  = 0UL;
+  accdb->snap_visit     = 0U;
   fd_accdb_shmem_snap_reset( accdb );
-  accdb->emit_pub       = 0UL;
-  accdb->emit_done      = 0UL;
   accdb->joiner_cnt     = 0UL;
   for( ulong i=0UL; i<FD_ACCDB_MAX_JOINERS; i++ ) accdb->joiner_epochs[ i ].val = ULONG_MAX;
 
@@ -550,6 +553,31 @@ fd_accdb_shmem_partition_info( fd_accdb_shmem_t const *          accdb,
   uchar compacting       = FD_VOLATILE_CONST( p->compacting_now );
   uchar queued           = FD_VOLATILE_CONST( p->queued );
   out->compaction_state  = compacting ? 2 : ( queued ? 1 : 0 );
+}
+
+void
+fd_accdb_shmem_snap_capture( fd_accdb_shmem_t * accdb,
+                             ulong              partition_idx,
+                             ulong              sz ) {
+  FD_CHECK_CRIT( partition_idx<accdb->partition_cnt, "partition index out of range" );
+  FD_VOLATILE( accdb->snap_cap_sz[ partition_idx ] ) = (uint)( ( sz+4095UL )>>12 );
+}
+
+uint
+fd_accdb_shmem_snap_take( fd_accdb_shmem_t * accdb,
+                          ulong              partition_idx,
+                          ulong *            out_off,
+                          ulong *            out_cnt ) {
+  FD_CHECK_CRIT( partition_idx<accdb->partition_cnt, "partition index out of range" );
+  /* Rooting changes the word only by CAS, after writing the entries it
+     counts (fd_accdb.c snap_spill), so the count we swap out covers
+     exactly the entries it will not keep elsewhere. */
+  ulong state = FD_ATOMIC_XCHG( &accdb->spill_state[ partition_idx ], FD_ACCDB_SPILL_STATE( 0U, FD_ACCDB_SPILL_TAKEN ) );
+  uint  cnt   = FD_ACCDB_SPILL_CNT( state );
+  FD_CHECK_CRIT( cnt<=FD_ACCDB_SPILL_BLK_MAX, "spill partition taken twice" );
+  fd_memcpy( out_off, fd_accdb_shmem_spill_buf( accdb, partition_idx )->off, cnt*sizeof(ulong) );
+  *out_cnt = cnt;
+  return FD_ACCDB_SPILL_HEAD( state );
 }
 
 void

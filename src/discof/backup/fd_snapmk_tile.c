@@ -97,6 +97,11 @@ FD_STATIC_ASSERT( SNAPMK_STATE_SLEEP==FD_METRICS_ENUM_SNAPMK_JOB_STATE_V_SLEEP_I
 FD_STATIC_ASSERT( SNAPMK_STATE_STARTUP==FD_METRICS_ENUM_SNAPMK_JOB_STATE_V_STARTUP_IDX, metrics_state );
 FD_STATIC_ASSERT( SNAPMK_STATE_STARTUP_BURST==FD_METRICS_ENUM_SNAPMK_JOB_STATE_V_STARTUP_BURST_IDX, metrics_state );
 
+#define SORT_NAME        sort_spill_off
+#define SORT_KEY_T       ulong
+#define SORT_BEFORE(a,b) ((a)<(b))
+#include "../../util/tmpl/fd_sort.c"
+
 #define RAW_BUF_SZ   (32UL<<20)
 #define COMP_BUF_SZ  ZSTD_COMPRESSBOUND( RAW_BUF_SZ )
 
@@ -248,6 +253,11 @@ struct fd_snapmk {
   fd_backup_stats_t *   stats;
   fd_snapmk_accparse_t  accparse[1];
 
+  /* Spilled offsets of the partition being parsed (fd_accdb.c "Snapshot
+     spill"), read back from the spill file and sorted */
+  ulong *                spill_off; /* FD_ACCDB_SPILL_PART_MAX */
+  fd_accdb_spill_blk_t * spill_blk; /* O_DIRECT read buffer */
+
   /* disk batch staging (FD_BACKUP_ORIG_ACC_DISK_BATCH).  A batch is
      staged out of the parser, then flushed to a zp tile once an output
      link has credit.  disk_batch_pending guards against re-staging while
@@ -304,7 +314,7 @@ typedef struct fd_snapmk fd_snapmk_t;
 
 FD_FN_CONST static inline ulong
 scratch_align( void ) {
-  return fd_ulong_max( fd_ulong_max( alignof(fd_snapmk_t), 32UL ), fd_txncache_align() );
+  return fd_ulong_max( fd_ulong_max( fd_ulong_max( alignof(fd_snapmk_t), 32UL ), fd_txncache_align() ), FD_ACCDB_SPILL_BLK_SZ );
 }
 
 FD_FN_PURE static inline ulong
@@ -320,6 +330,8 @@ scratch_footprint( fd_topo_tile_t const * tile ) {
   l = FD_LAYOUT_APPEND( l, alignof(ulong),                   zp_cnt*FD_SNAPMK_ZP_DEPTH*sizeof(ulong)                      );
   l = FD_LAYOUT_APPEND( l, fd_txncache_writer_arena_align(), fd_txncache_writer_arena_sz( tile->snapmk.max_txn_per_slot ) );
   l = FD_LAYOUT_APPEND( l, fd_accdb_align(),                 fd_accdb_footprint( max_live_slots, 0 )                      );
+  l = FD_LAYOUT_APPEND( l, alignof(ulong),                   FD_ACCDB_SPILL_PART_MAX*sizeof(ulong)                        );
+  l = FD_LAYOUT_APPEND( l, FD_ACCDB_SPILL_BLK_SZ,            sizeof(fd_accdb_spill_blk_t)                                 );
   return FD_LAYOUT_FINI( l, scratch_align() );
 }
 
@@ -352,7 +364,7 @@ populate_allowed_fds( fd_topo_t const *      topo,
                       ulong                  out_fds_cnt,
                       int *                  out_fds ) {
   fd_snapmk_t * ctx = fd_topo_obj_laddr( topo, tile->tile_obj_id );
-  if( FD_UNLIKELY( out_fds_cnt<6UL+(ulong)ctx->snap_max ) ) FD_LOG_ERR(( "out_fds_cnt %lu", out_fds_cnt ));
+  if( FD_UNLIKELY( out_fds_cnt<7UL+(ulong)ctx->snap_max ) ) FD_LOG_ERR(( "out_fds_cnt %lu", out_fds_cnt ));
   ulong out_cnt = 0UL;
   out_fds[ out_cnt++ ] = 2; /* stderr */
   if( FD_LIKELY( -1!=fd_log_private_logfile_fd() ) )
@@ -361,6 +373,7 @@ populate_allowed_fds( fd_topo_t const *      topo,
   out_fds[ out_cnt++ ] = FD_ACCDB_FD_RO;
   out_fds[ out_cnt++ ] = FD_VOTE_STAKES_FD; /* vote stakes disk spill */
   out_fds[ out_cnt++ ] = FD_TXNCACHE_FD; /* transaction cache spill */
+  out_fds[ out_cnt++ ] = FD_ACCDB_FD_SPILL; /* accdb snapshot spill */
   for( uint i=0U; i<ctx->snap_max; i++ )
     out_fds[ out_cnt++ ] = FD_SNAP_FD( i ); /* snapshot pool */
   return out_cnt;
@@ -379,7 +392,8 @@ populate_allowed_seccomp( fd_topo_t const *      topo,
       (uint)FD_SNAP_FD( 0 ), (uint)FD_SNAP_FD( ctx->snap_max-1U ),
       (uint)FD_ACCDB_FD_RO,
       (uint)FD_VOTE_STAKES_FD,
-      (uint)FD_TXNCACHE_FD );
+      (uint)FD_TXNCACHE_FD,
+      (uint)FD_ACCDB_FD_SPILL );
   return sock_filter_policy_fd_snapmk_tile_instr_cnt;
 }
 
@@ -398,6 +412,8 @@ unprivileged_init( fd_topo_t const *      topo,
   ulong *       _rd_shdw = FD_SCRATCH_ALLOC_APPEND( l, alignof(ulong),                   zp_cnt*FD_SNAPMK_ZP_DEPTH*sizeof(ulong) );
   void *        _arena   = FD_SCRATCH_ALLOC_APPEND( l, fd_txncache_writer_arena_align(), fd_txncache_writer_arena_sz( tile->snapmk.max_txn_per_slot ) );
   void *        _accdb   = FD_SCRATCH_ALLOC_APPEND( l, fd_accdb_align(),                 fd_accdb_footprint( max_live_slots, 0 ) );
+  ctx->spill_off         = FD_SCRATCH_ALLOC_APPEND( l, alignof(ulong),                   FD_ACCDB_SPILL_PART_MAX*sizeof(ulong) );
+  ctx->spill_blk         = FD_SCRATCH_ALLOC_APPEND( l, FD_ACCDB_SPILL_BLK_SZ,            sizeof(fd_accdb_spill_blk_t) );
   ulong end = FD_SCRATCH_ALLOC_FINI( l, scratch_align() );
   ctx->status_cache_writer_arena    = _arena;
   ctx->status_cache_writer_arena_sz = fd_txncache_writer_arena_sz( tile->snapmk.max_txn_per_slot );
@@ -1550,7 +1566,7 @@ after_credit( fd_snapmk_t *       ctx,
         ctx->state = SNAPMK_STATE_ACCDB_DELTA;
       } else {
         /* Accounts are read by snapshot generation, which accdb keeps
-           while rooting moves on (fd_accdb.c "Snapshot keeps"): give
+           while rooting moves on (fd_accdb.c "Snapshot spill"): give
            replay its bank back */
         snapmk_bank_release( ctx, stem );
         ctx->state = SNAPMK_STATE_ACCDB_CACHE;
@@ -1944,6 +1960,35 @@ snapzp_stamp_shadow( fd_snapmk_t * ctx,
   ctx->rd_shadow[ out_idx ][ pub_seq & (FD_SNAPMK_ZP_DEPTH-1UL) ] = ctx->rd_seq;
 }
 
+/* snapmk_spill_take takes partition p's spilled offsets before its
+   records are resolved (fd_accdb.c "Snapshot spill"): the unwritten
+   block from shmem, the written ones read back from the spill file
+   (O_DIRECT, newest first), sorted for the parser's merge. */
+
+static void
+snapmk_spill_take( fd_snapmk_t * ctx,
+                   ulong         p ) {
+  fd_snapmk_accparse_t * parse = ctx->accparse;
+  ulong *                off   = ctx->spill_off;
+  ulong                  cnt;
+  uint blk = fd_accdb_shmem_snap_take( ctx->accdb_shmem, p, off, &cnt );
+  while( blk ) {
+    long rsz = pread( FD_ACCDB_FD_SPILL, ctx->spill_blk, FD_ACCDB_SPILL_BLK_SZ, (long)( (ulong)( blk-1U )*FD_ACCDB_SPILL_BLK_SZ ) );
+    if( FD_UNLIKELY( rsz!=(long)FD_ACCDB_SPILL_BLK_SZ ) ) {
+      FD_LOG_ERR(( "pread(snapshot spill file) failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+    }
+    ulong n = ctx->spill_blk->cnt;
+    FD_CHECK_CRIT( n<=FD_ACCDB_SPILL_BLK_MAX && cnt+n<=FD_ACCDB_SPILL_PART_MAX, "corrupt snapshot spill block" );
+    fd_memcpy( off+cnt, ctx->spill_blk->off, n*sizeof(ulong) );
+    cnt += n;
+    blk  = ctx->spill_blk->prev;
+  }
+  sort_spill_off_inplace( off, cnt );
+  parse->spill_off = off;
+  parse->spill_cnt = cnt;
+  parse->spill_cur = 0UL;
+}
+
 /* snaprd_frag ingests a new accdb disk data frag from snaprd. */
 
 static int
@@ -1970,6 +2015,8 @@ snaprd_frag( fd_snapmk_t *       ctx,
   FD_CHECK_CRIT( fd_frag_meta_ctl_orig( ctl )==FD_BACKUP_ORIG_DISK_FRAG, "unexpected snaprd frag orig" );
   FD_CHECK_CRIT( frag_sz && frag_sz<=FD_BACKUP_RD_MTU, "invalid snaprd frag data size" );
   if( FD_LIKELY( !parse->input_active ) ) {
+    /* First frag of a partition: its spilled records first */
+    if( FD_UNLIKELY( fd_frag_meta_ctl_som( ctl ) ) ) snapmk_spill_take( ctx, sig/fd_accdb_shmem_partition_sz( ctx->accdb_shmem ) );
     uchar const * data = fd_chunk_to_laddr_const( ctx->rd_in_mem, chunk );
     parse->data            = data;
     parse->data_sz         = frag_sz;
@@ -2036,8 +2083,8 @@ snaprd_frag( fd_snapmk_t *       ctx,
       FD_CHECK_ERR( !parse->ps_cnt, "prestaged batch outlived its frag" );
 
       /* Last frag of a partition: every record in it has been
-         resolved against the index, so compaction may move it
-         (fd_accdb.c "Snapshot keeps").  Records do not cross
+         resolved (index or spill), so compaction may move it
+         (fd_accdb.c "Snapshot spill").  Records do not cross
          partitions. */
       if( FD_UNLIKELY( fd_frag_meta_ctl_eom( ctl ) ) ) {
         if( FD_UNLIKELY( parse->meta_sz || parse->acc_active || parse->pub_pending ) ) {
@@ -2046,6 +2093,8 @@ snaprd_frag( fd_snapmk_t *       ctx,
                         parse->src_off, parse->meta_sz, parse->acc_active,
                         parse->acc_off, parse->acc_sz, parse->pub_pending ));
         }
+        FD_CHECK_CRIT( parse->spill_cur==parse->spill_cnt, "spilled record missing from its partition" );
+        parse->spill_cnt = parse->spill_cur = 0UL;
         fd_accdb_shmem_snap_scanned( ctx->accdb_shmem, sig/fd_accdb_shmem_partition_sz( ctx->accdb_shmem ) );
       }
       return 0;

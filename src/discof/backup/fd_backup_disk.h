@@ -51,6 +51,13 @@ struct fd_snapmk_accparse {
   fd_backup_accidx_t idx;
   visited_set_t *    visited_set;
 
+  /* Spilled offsets of the partition being parsed, sorted (fd_accdb.c
+     "Snapshot spill"): records at them are emitted without an index
+     entry.  spill_cur advances as records go by (offset order). */
+  ulong const * spill_off;
+  ulong         spill_cnt;
+  ulong         spill_cur;
+
   /* defrag buffer for torn disk partition data */
   union __attribute__((packed)) {
     uchar buf[ sizeof(fd_accdb_disk_meta_t) ];
@@ -82,7 +89,14 @@ FD_PROTOTYPES_BEGIN
    offset.  accdb file offsets are unique.  The record is skipped if
    no entry points at it (a superseded version still on disk), if the
    entry is unrooted or a tombstone, or if the account was already
-   emitted from cache or from another partition. */
+   emitted from cache or from another partition.
+
+   A record no entry claims is emitted anyway if its offset was spilled
+   (acc_idx FD_BACKUP_ACC_IDX_SPILLED): rooting superseded it and freed
+   its entry, but the snapshot holds it.  Either way a record is emitted
+   once, and its account has a newer rooted version, so no other record
+   of the account is.  Records come in offset order (file_off ascending
+   across calls within a partition). */
 
 static inline void
 fd_snapmk_accparse_lookup( fd_snapmk_accparse_t * parse,
@@ -143,11 +157,28 @@ fd_snapmk_accparse_lookup( fd_snapmk_accparse_t * parse,
   FD_COMPILER_MFENCE();
   FD_VOLATILE( *idx->epoch_slot ) = ULONG_MAX;
 
+  /* Spilled records: merge with the sorted spilled offsets */
+  if( FD_UNLIKELY( parse->spill_cur<parse->spill_cnt ) ) {
+    ulong const * so  = parse->spill_off;
+    ulong         sc  = parse->spill_cnt;
+    ulong         cur = parse->spill_cur;
+    for( ulong i=0UL; i<cnt; i++ ) {
+      while( cur<sc && so[ cur ]<file_off[ i ] ) cur++;
+      if( cur<sc && so[ cur ]==file_off[ i ] ) {
+        /* Rooting publishes the offset just before it unlinks the
+           entry: if we got in between, the index claim stands */
+        if( acc_idx[ i ]==UINT_MAX ) acc_idx[ i ] = FD_BACKUP_ACC_IDX_SPILLED;
+        cur++;
+      }
+    }
+    parse->spill_cur = cur;
+  }
+
   /* Claim each account for this snapshot, dropping the records that
      lost the claim to an earlier sighting. */
   for( ulong i=0UL; i<cnt; i++ ) {
     uint ele = acc_idx[ i ];
-    if( FD_UNLIKELY( ele==UINT_MAX ) ) continue;
+    if( FD_UNLIKELY( ele==UINT_MAX || ele==FD_BACKUP_ACC_IDX_SPILLED ) ) continue;
     if( FD_UNLIKELY( fd_backup_visited_test_and_set( parse->visited_set, (ulong)ele ) ) ) {
       acc_idx[ i ] = UINT_MAX;
     }

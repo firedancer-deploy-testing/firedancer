@@ -15,6 +15,7 @@
    pin syscalls to a fixed fd.  fd 123462 is reserved by XDP. */
 
 #define FD_ACCDB_FD_RW (123461)
+#define FD_ACCDB_FD_SPILL (123452) /* snapshot spill file, O_DIRECT (fd_accdb.c "Snapshot spill") */
 #define FD_ACCDB_FD_RO (123460)
 
 struct fd_accdb_entry {
@@ -513,10 +514,19 @@ fd_accdb_read_one_nocache( fd_accdb_t *       accdb,
                            uchar *            out_data,
                            ulong *            out_data_len );
 
+/* fd_accdb_set_spill_fd gives the background join (the accdb tile) the
+   snapshot spill file (O_DIRECT, fd_accdb.c "Snapshot spill").  Without
+   one, superseded versions a running snapshot holds stay in the index
+   until it ends. */
+
+void
+fd_accdb_set_spill_fd( fd_accdb_t * accdb,
+                       int          spill_fd );
+
 /* fd_accdb_read_one_snap is fd_accdb_read_one_nocache for snapshot
    producers: reads the version of pubkey that a snapshot of root
    generation snap_gen holds, even after rooting moved past it.  Only
-   valid while that snapshot runs (fd_accdb.c "Snapshot keeps").
+   valid while that snapshot runs (fd_accdb.c "Snapshot spill").
    Read-only joins may call it. */
 
 int
@@ -528,18 +538,6 @@ fd_accdb_read_one_snap( fd_accdb_t *  accdb,
                         uchar *       out_owner,
                         uchar *       out_data,
                         ulong *       out_data_len );
-
-/* fd_accdb_snap_free_kept frees the kept versions acc_idx[0,cnt), which
-   the snapshot producer emitted after rooting kept them (it visited
-   them second, fd_accdb_snap_visit), as one deferred batch.  Accdb tile
-   only.  Returns 0 without freeing anything if a batch is still held
-   (retry later), 1 on success.  The producer counts every batch it
-   sends in shmem emit_pub before sending it. */
-
-int
-fd_accdb_snap_free_kept( fd_accdb_t * accdb,
-                         uint const * acc_idx,
-                         ulong        cnt );
 
 /* Reads owner (32 bytes) and data length without acquiring account data.
    Uses cache when available, otherwise reads only the owner from disk.

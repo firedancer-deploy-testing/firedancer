@@ -43,18 +43,7 @@ struct fd_snapzp {
   fd_accdb_t *       accdb;
   fd_accdb_shmem_t * accdb_shmem; /* mapped rw: visit bits */
   uint               root_gen;    /* accdb generation of the snapshot */
-  int                full;        /* full snapshot: visit what is emitted */
-
-  /* snapzp_accdb out link: kept versions to free (fd_accdb.c "Snapshot
-     keeps").  Batched; published once per input frag. */
-  struct {
-    ulong       idx;
-    fd_wksp_t * mem;
-    ulong       chunk0;
-    ulong       wmark;
-    ulong       chunk;
-  } accdb_out;
-  fd_backup_emitted_msg_t emitted[1];
+  int                full;        /* full snapshot: mark what is emitted */
 
   /* compression buffer */
   ZSTD_CCtx *    zst;
@@ -205,17 +194,6 @@ unprivileged_init( fd_topo_t const *      topo,
     }
   }
   FD_TEST( ctx->snapmk_zp_mem );
-
-  FD_TEST( tile->out_cnt==1UL );
-  fd_topo_link_t const * accdb_link = &topo->links[ tile->out_link_id[ 0 ] ];
-  FD_TEST( !strcmp( accdb_link->name, "snapzp_accdb" ) );
-  FD_TEST( accdb_link->mtu>=sizeof(fd_backup_emitted_msg_t) );
-  ctx->accdb_out.idx    = 0UL;
-  ctx->accdb_out.mem    = topo->workspaces[ topo->objs[ accdb_link->dcache_obj_id ].wksp_id ].wksp;
-  ctx->accdb_out.chunk0 = fd_dcache_compact_chunk0( ctx->accdb_out.mem, accdb_link->dcache );
-  ctx->accdb_out.wmark  = fd_dcache_compact_wmark ( ctx->accdb_out.mem, accdb_link->dcache, accdb_link->mtu );
-  ctx->accdb_out.chunk  = ctx->accdb_out.chunk0;
-  ctx->emitted->cnt     = 0U;
 
   /* discover snaprd_out link */
   ulong snaprd_wksp_id = fd_topo_find_wksp( topo, "snaprd_out" );
@@ -475,32 +453,17 @@ zip_flush( fd_snapzp_t * ctx ) {
   ctx->comp_buf.pos = 0UL;
 }
 
-/* emitted visits version acc_idx for the running full snapshot once it
-   is in the snapshot ("Snapshot keeps" in fd_accdb.c).  If rooting kept
-   it (we are second), it goes to the accdb tile to free.  Call once its
-   fields and data are copied.  emitted_flush publishes the batch. */
-
-static void
-emitted_flush( fd_snapzp_t *       ctx,
-               fd_stem_context_t * stem ) {
-  if( FD_LIKELY( !ctx->emitted->cnt ) ) return;
-  ulong sz = sizeof(uint)+ctx->emitted->cnt*sizeof(uint);
-  fd_memcpy( fd_chunk_to_laddr( ctx->accdb_out.mem, ctx->accdb_out.chunk ), ctx->emitted, sz );
-  /* counted before it is visible, so DONE waits for it */
-  FD_ATOMIC_FETCH_AND_ADD( &ctx->accdb_shmem->emit_pub, 1UL );
-  fd_stem_publish( stem, ctx->accdb_out.idx, 0UL, ctx->accdb_out.chunk, sz, 0UL, 0UL, 0UL );
-  ctx->accdb_out.chunk = fd_dcache_compact_next( ctx->accdb_out.chunk, sz, ctx->accdb_out.chunk0, ctx->accdb_out.wmark );
-  ctx->emitted->cnt    = 0U;
-}
+/* emitted marks version acc_idx as in the running full snapshot, so
+   rooting frees it when it supersedes it rather than spilling or
+   keeping it (fd_accdb.c "Snapshot spill").  Call once its fields and
+   data are copied.  Spilled records have no index entry. */
 
 static inline void
 emitted( fd_snapzp_t * ctx,
          uint          acc_idx ) {
-  if( FD_UNLIKELY( !ctx->full ) ) return;
+  if( FD_UNLIKELY( !ctx->full || acc_idx==FD_BACKUP_ACC_IDX_SPILLED ) ) return;
   fd_accdb_accmeta_t * m = (fd_accdb_accmeta_t *)&ctx->acc_cache->idx.acc_pool[ acc_idx ];
-  if( FD_LIKELY( !fd_accdb_snap_visit( m, FD_VOLATILE_CONST( ctx->accdb_shmem->snap_visit ) ) ) ) return;
-  FD_CHECK_CRIT( ctx->emitted->cnt<FD_BACKUP_EMITTED_MAX, "emitted batch overflow" );
-  ctx->emitted->acc_idx[ ctx->emitted->cnt++ ] = acc_idx;
+  fd_accdb_snap_visit( m, FD_VOLATILE_CONST( ctx->accdb_shmem->snap_visit ) );
 }
 
 /* accmeta_await_evict waits until the account data belonging to the
@@ -786,7 +749,7 @@ msg_acc_disk_batch( fd_snapzp_t *                      ctx,
   for( ulong i=0UL; i<FD_BACKUP_DISK_PARA; i++ ) {
     uint acc_idx = batch->acc_idx[ i ];
     if( acc_idx==UINT_MAX ) continue;
-    FD_CHECK_CRIT( fd_backup_accidx_valid( idx, acc_idx ), "account index bounds check fail" );
+    FD_CHECK_CRIT( fd_backup_accidx_valid( idx, acc_idx ) || acc_idx==FD_BACKUP_ACC_IDX_SPILLED, "account index bounds check fail" );
 
     fd_accdb_disk_meta_t const * dm = (fd_accdb_disk_meta_t const *)( base + batch->frag_off[ i ] );
     FD_CHECK_CRIT( (ulong)(dm+1) <= (ulong)ctx->snaprd_data1, "account data bounds check fail" );
@@ -850,7 +813,7 @@ returnable_frag( fd_snapzp_t *       ctx,
                  ulong               tsorig,
                  ulong               tspub,
                  fd_stem_context_t * stem ) {
-  (void)in_idx;
+  (void)in_idx; (void)stem;
   ctx->idle_cnt = 0UL;
   ulong orig = fd_frag_meta_ctl_orig( ctl );
 
@@ -900,7 +863,6 @@ returnable_frag( fd_snapzp_t *       ctx,
     FD_LOG_CRIT(( "unknown backup instruction (orig=%lu, seq=%lu)", orig, seq ));
   }
 
-  emitted_flush( ctx, stem );
   return 0;
 }
 

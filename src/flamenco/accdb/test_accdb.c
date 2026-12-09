@@ -3254,16 +3254,9 @@ test_reservation_credits( void ) {
   test_teardown( a, fd );
 }
 
-/* test_snapshot_keeps: while a full snapshot of root R runs, rooting
-   moves on.  Superseded versions R holds stay linked (kept) until the
-   producer emits them, then go.  Later snapshots check the visit bit
-   across snapshots (fd_accdb_snap_visit).  Records are 4 MiB in 12 MiB partitions
-   with a tiny cache, so rewrites push old versions to disk and fill
-   partitions past the compaction threshold.  Compaction must hold
-   partitions the producer has not scanned (snap_scanned) and relocate
-   kept records once it has.  Also covers: a version emitted before it
-   is superseded is freed at once; a rooted tombstone is kept while it
-   shadows a kept version; DONE sweeps what was never emitted. */
+/* Snapshot spill tests (fd_accdb.c "Snapshot spill").  Records are
+   4 MiB in 12 MiB partitions with a tiny cache, so versions land on
+   disk and rewrites fill partitions past the compaction threshold. */
 
 #define KEEP_REC_SZ  (4UL<<20)
 #define KEEP_ACC_CNT (4UL)
@@ -3275,114 +3268,148 @@ keep_mk_key( ulong i, uchar key[ 32UL ] ) {
   FD_STORE( ulong, key+8, i );
 }
 
-/* keep_check reads key's snapshot version and checks it.  emit then
-   plays the producer: visit it, and if it was kept (we are second),
-   have the accdb tile free it. */
+static ulong
+tiny_cache_fp( void ) {
+  ulong const data[ FD_ACCDB_CACHE_CLASS_CNT ] =
+    { 128UL, 512UL, 2048UL, 8192UL, 32768UL, 131072UL, 1048576UL, 10485760UL };
+  ulong fp = 0UL;
+  for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) fp += 2UL*( data[ c ] + FD_ACCDB_CACHE_META_SZ );
+  return fp;
+}
 
-static void
-keep_check( fd_accdb_t *  accdb,
-            uint          gen,
-            uchar const * key,
-            ulong         expect_lamports,
-            uchar         expect_fill,
-            int           emit ) {
-  static uchar buf[ KEEP_REC_SZ ];
-  ulong lamports = 0UL; int exec = 0; uchar owner[ 32UL ]; ulong data_len = 0UL;
-  int src = fd_accdb_read_one_snap( accdb, gen, key, &lamports, &exec, owner, buf, &data_len );
-  FD_TEST( src!=FD_ACCDB_READ_ONE_NOCACHE_MISS );
-  FD_TEST( lamports==expect_lamports );
-  FD_TEST( data_len==KEEP_REC_SZ );
-  FD_TEST( buf[ 0 ]==expect_fill && buf[ KEEP_REC_SZ-1UL ]==expect_fill );
-  if( !emit ) return;
+/* snap_pool returns the shmem acc pool (same layout walk as
+   fd_accdb_join_readonly). */
 
-  /* Find it in the pool (same layout walk as fd_accdb_join_readonly) */
-  fd_accdb_shmem_t * shmem = test_shmem_mem;
+static fd_accdb_accmeta_t *
+snap_pool( fd_accdb_shmem_t * shmem ) {
   FD_SCRATCH_ALLOC_INIT( l, shmem );
   FD_SCRATCH_ALLOC_APPEND( l, FD_ACCDB_SHMEM_ALIGN, sizeof(fd_accdb_shmem_t) );
   FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_accdb_fork_shmem_t), shmem->max_live_slots*sizeof(fd_accdb_fork_shmem_t) );
   FD_SCRATCH_ALLOC_APPEND( l, descends_set_align(), shmem->max_live_slots*descends_set_footprint( shmem->max_live_slots ) );
   FD_SCRATCH_ALLOC_APPEND( l, alignof(uint), shmem->chain_cnt*sizeof(uint) );
-  fd_accdb_accmeta_t * pool = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_accdb_accmeta_t), shmem->max_accounts*sizeof(fd_accdb_accmeta_t) );
-  uint idx = UINT_MAX;
-  for( uint i=0U; i<(uint)shmem->max_accounts; i++ ) {
-    fd_accdb_accmeta_t * m = &pool[ i ];
-    if( !memcmp( m->key.pubkey, key, 32UL ) && m->key.generation<=gen &&
-        !FD_ACCDB_SIZE_UNLINKED( FD_ACCDB_DATA_ES( m->data ) ) && m->lamports==expect_lamports ) idx = i;
-  }
-  FD_TEST( idx!=UINT_MAX );
-  if( fd_accdb_snap_visit( &pool[ idx ], shmem->snap_visit ) ) {
-    shmem->emit_pub++;
-    FD_TEST( fd_accdb_snap_free_kept( accdb, &idx, 1UL ) );
-  }
+  return FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_accdb_accmeta_t), shmem->max_accounts*sizeof(fd_accdb_accmeta_t) );
 }
 
-static void
-test_snapshot_keeps( void ) {
-  ulong const data[ FD_ACCDB_CACHE_CLASS_CNT ] =
-    { 128UL, 512UL, 2048UL, 8192UL, 32768UL, 131072UL, 1048576UL, 10485760UL };
-  ulong tiny_fp = 0UL;
-  for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) tiny_fp += 2UL*( data[ c ] + FD_ACCDB_CACHE_META_SZ );
+/* snap_find returns the linked version of key with lamports, or NULL. */
 
+static fd_accdb_accmeta_t *
+snap_find( fd_accdb_shmem_t * shmem,
+           uchar const *      key,
+           ulong              lamports ) {
+  fd_accdb_accmeta_t * pool = snap_pool( shmem );
+  for( ulong i=0UL; i<shmem->max_accounts; i++ ) {
+    fd_accdb_accmeta_t * m = &pool[ i ];
+    if( !memcmp( m->key.pubkey, key, 32UL ) && m->lamports==lamports &&
+        !FD_ACCDB_SIZE_UNLINKED( FD_ACCDB_DATA_ES( m->data ) ) && m->key.generation ) return m;
+  }
+  return NULL;
+}
+
+/* snap_read_check reads key's snapshot version and checks it. */
+
+static void
+snap_read_check( fd_accdb_t *  accdb,
+                 uint          gen,
+                 uchar const * key,
+                 ulong         expect_lamports,
+                 uchar         expect_fill ) {
+  static uchar buf[ KEEP_REC_SZ ];
+  ulong lamports = 0UL; int exec = 0; uchar owner[ 32UL ]; ulong data_len = 0UL;
+  FD_TEST( fd_accdb_read_one_snap( accdb, gen, key, &lamports, &exec, owner, buf, &data_len )!=FD_ACCDB_READ_ONE_NOCACHE_MISS );
+  FD_TEST( lamports==expect_lamports && data_len==KEEP_REC_SZ );
+  FD_TEST( buf[ 0 ]==expect_fill && buf[ KEEP_REC_SZ-1UL ]==expect_fill );
+}
+
+/* snap_level roots one level on parent writing cnt keys (lamports=0
+   closes, data filled with fill+i). */
+
+static fd_accdb_fork_id_t
+snap_level( fd_accdb_t *        accdb,
+            fd_accdb_fork_id_t  parent,
+            uchar               keys[][ 32UL ],
+            ulong const *       idx,
+            ulong const *       lamports,
+            ulong               cnt,
+            uchar               fill ) {
+  static uchar data[ KEEP_REC_SZ ];
+  fd_accdb_fork_id_t f = fd_accdb_attach_child( accdb, parent );
+  for( ulong i=0UL; i<cnt; i++ ) {
+    memset( data, (int)( fill+idx[ i ] ), KEEP_REC_SZ );
+    accdb_write( accdb, f, keys[ idx[ i ] ], lamports[ i ], lamports[ i ] ? data : NULL, lamports[ i ] ? KEEP_REC_SZ : 0UL, owner2 );
+  }
+  fd_accdb_advance_root( accdb, f );
+  for( int k=0; k<8; k++ ) drain_background( accdb );
+  return f;
+}
+
+/* spill_take plays the producer for partition p: takes its spilled
+   offsets (shmem block + spill file chain), returns them sorted. */
+
+static ulong
+spill_take( fd_accdb_shmem_t * shmem,
+            int                spill_fd,
+            ulong              p,
+            ulong *            out ) {
+  ulong cnt;
+  uint blk = fd_accdb_shmem_snap_take( shmem, p, out, &cnt );
+  static fd_accdb_spill_blk_t b __attribute__((aligned(4096)));
+  while( blk ) {
+    FD_TEST( pread( spill_fd, &b, sizeof(b), (long)( (ulong)( blk-1U )*sizeof(b) ) )==(long)sizeof(b) );
+    fd_memcpy( out+cnt, b.off, b.cnt*sizeof(ulong) );
+    cnt += b.cnt;
+    blk  = b.prev;
+  }
+  for( ulong i=1UL; i<cnt; i++ ) for( ulong j=i; j && out[ j-1 ]>out[ j ]; j-- ) { ulong t=out[ j ]; out[ j ]=out[ j-1 ]; out[ j-1 ]=t; }
+  return cnt;
+}
+
+/* test_snapshot_keep: without a spill file (or before the scan
+   captured its partitions), superseded versions a full snapshot of R
+   holds stay in the index until DONE, compaction holds partitions the
+   scan has not finished, a version the producer marked emitted is
+   freed at once, a rooted tombstone stays while it shadows a kept
+   version, and the visit bit resets per snapshot. */
+
+static void
+test_snapshot_keep( void ) {
   int fd;
-  fd_accdb_t * accdb = test_setup_ex( &fd, 1024UL, 64UL, 64UL, 64UL, 12UL<<20, tiny_fp, 2UL, 1UL, 0UL );
+  fd_accdb_t * accdb = test_setup_ex( &fd, 1024UL, 64UL, 64UL, 64UL, 12UL<<20, tiny_cache_fp(), 2UL, 1UL, 0UL );
   fd_accdb_shmem_t * shmem = test_shmem_mem;
-  static uchar fill[ KEEP_REC_SZ ];
 
   uchar keys[ KEEP_ACC_CNT ][ 32UL ];
   for( ulong i=0UL; i<KEEP_ACC_CNT; i++ ) keep_mk_key( i, keys[ i ] );
+  ulong all[ KEEP_ACC_CNT ] = { 0UL, 1UL, 2UL, 3UL };
 
   /* Root R holds version 1 of every account */
   fd_accdb_fork_id_t root = fd_accdb_attach_child( accdb, SENTINEL );
-  fd_accdb_fork_id_t r    = fd_accdb_attach_child( accdb, root );
-  for( ulong i=0UL; i<KEEP_ACC_CNT; i++ ) {
-    memset( fill, (int)(0x10+i), KEEP_REC_SZ );
-    accdb_write( accdb, r, keys[ i ], 100UL+i, fill, KEEP_REC_SZ, owner2 );
-  }
-  fd_accdb_advance_root( accdb, r );
-  drain_background( accdb );
+  fd_accdb_fork_id_t r = snap_level( accdb, root, keys, all, (ulong[]){ 100UL, 101UL, 102UL, 103UL }, KEEP_ACC_CNT, 0x10 );
 
-  /* Start the snapshot: keeps for the applied root R */
   fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_START_FULL );
   drain_background( accdb );
   FD_TEST( fd_accdb_snapshot_sync_state( &shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
-  FD_TEST( shmem->root_fork_id.val==r.val );
   uint gen = shmem->snap_gen;
   FD_TEST( gen!=UINT_MAX );
-  for( ulong p=0UL; p<shmem->partition_max; p++ ) FD_TEST( !fd_accdb_shmem_snap_is_scanned( shmem, p ) );
 
-  /* Account 0 is emitted before anything supersedes it */
-  keep_check( accdb, gen, keys[ 0 ], 100UL, 0x10, 1 );
+  /* The producer emits account 0 before anything supersedes it */
+  fd_accdb_snap_visit( snap_find( shmem, keys[ 0 ], 100UL ), shmem->snap_visit );
 
-  /* Root three more levels, each rewriting accounts 0..2, and closing
-     account 3 on the last (a rooted tombstone over a kept version) */
-  fd_accdb_fork_id_t parent = r;
-  for( ulong lvl=0UL; lvl<3UL; lvl++ ) {
-    fd_accdb_fork_id_t f = fd_accdb_attach_child( accdb, parent );
-    for( ulong i=0UL; i<KEEP_ACC_CNT; i++ ) {
-      if( i==3UL && lvl<2UL ) continue;
-      memset( fill, (int)(0x40+16UL*lvl+i), KEEP_REC_SZ );
-      ulong lamports = i==3UL ? 0UL : 1000UL*(lvl+1UL)+i;
-      accdb_write( accdb, f, keys[ i ], lamports, i==3UL ? NULL : fill, i==3UL ? 0UL : KEEP_REC_SZ, owner2 );
-    }
-    fd_accdb_advance_root( accdb, f );
-    for( int k=0; k<8; k++ ) drain_background( accdb );
-    parent = f;
-  }
+  /* Three levels rewrite accounts 0..2; the last closes account 3 */
+  fd_accdb_fork_id_t f = r;
+  f = snap_level( accdb, f, keys, all, (ulong[]){ 1000UL, 1001UL, 1002UL }, 3UL, 0x40 );
+  f = snap_level( accdb, f, keys, all, (ulong[]){ 2000UL, 2001UL, 2002UL }, 3UL, 0x50 );
+  f = snap_level( accdb, f, keys, all, (ulong[]){ 3000UL, 3001UL, 3002UL, 0UL }, 4UL, 0x60 );
 
-  /* Account 0 went at once (emitted already), 1..3 are kept; account 3's
-     tombstone stays to shadow its kept version */
+  /* Account 0 went at once (emitted), 1..3 kept; 3's tombstone stays */
   FD_TEST( shmem->keep_cnt==3UL );
-  FD_TEST( fd_accdb_shmetrics( accdb )->accounts_total==3UL+3UL+1UL ); /* live 0..2, kept 1..3, tombstone 3 */
-
-  /* The live fork sees the newest (account 3 closed); the snapshot sees R */
+  FD_TEST( fd_accdb_shmetrics( accdb )->accounts_total==3UL+3UL+1UL );
   for( ulong i=0UL; i<KEEP_ACC_CNT; i++ ) {
     ulong lamports; ulong dl; uchar o[ 32UL ];
-    int found = accdb_read( accdb, parent, keys[ i ], &lamports, NULL, &dl, o );
+    int found = accdb_read( accdb, f, keys[ i ], &lamports, NULL, &dl, o );
     if( i==3UL ) FD_TEST( !found );
     else         FD_TEST( found && lamports==3000UL+i );
   }
-  keep_check( accdb, gen, keys[ 1 ], 101UL, 0x11, 0 );
-  keep_check( accdb, gen, keys[ 3 ], 103UL, 0x13, 0 );
+  snap_read_check( accdb, gen, keys[ 1 ], 101UL, 0x11 );
+  snap_read_check( accdb, gen, keys[ 3 ], 103UL, 0x13 );
 
   /* Compaction holds every partition until the producer scanned it */
   fd_accdb_shmem_metrics_t const * m = fd_accdb_shmetrics( accdb );
@@ -3390,100 +3417,139 @@ test_snapshot_keeps( void ) {
   ulong done_before = m->compactions_completed;
   for( int k=0; k<64; k++ ) drain_background( accdb );
   FD_TEST( m->compactions_completed==done_before );
-
-  /* Scanning the head of the compaction queue (earliest enqueued)
-     releases it alone */
-  ulong part_max = shmem->partition_max;
-  ulong head = ULONG_MAX, head_epoch = ULONG_MAX, queued_cnt = 0UL;
-  for( ulong p=0UL; p<part_max; p++ ) {
-    fd_accdb_shmem_partition_info_t info[ 1 ];
-    fd_accdb_shmem_partition_info( shmem, p, info );
-    if( info->compaction_state!=1 ) continue;
-    queued_cnt++;
-    if( info->compaction_epoch<head_epoch ) { head = p; head_epoch = info->compaction_epoch; }
-  }
-  FD_TEST( head!=ULONG_MAX );
-  fd_accdb_shmem_snap_scanned( shmem, head );
-  for( int k=0; k<64; k++ ) drain_background( accdb );
-  FD_TEST( m->compactions_completed==done_before+1UL );
-  if( queued_cnt>1UL ) FD_TEST( m->compactions_completed<done_before+queued_cnt );
-
-  /* The rest, relocating kept records too */
-  for( ulong p=0UL; p<part_max; p++ ) {
-    fd_accdb_shmem_snap_scanned( shmem, p );
-    for( int k=0; k<16; k++ ) drain_background( accdb );
-  }
+  for( ulong p=0UL; p<shmem->partition_max; p++ ) fd_accdb_shmem_snap_scanned( shmem, p );
   for( int k=0; k<256; k++ ) drain_background( accdb );
   FD_TEST( m->compactions_completed>done_before );
-  keep_check( accdb, gen, keys[ 1 ], 101UL, 0x11, 0 );
+  snap_read_check( accdb, gen, keys[ 1 ], 101UL, 0x11 ); /* kept records relocated */
 
-  /* Emitting 1 and 3 frees them (and 3's tombstone); 2 is never emitted */
-  keep_check( accdb, gen, keys[ 1 ], 101UL, 0x11, 1 );
-  keep_check( accdb, gen, keys[ 3 ], 103UL, 0x13, 1 );
-  for( int k=0; k<4; k++ ) drain_background( accdb );
-  FD_TEST( shmem->keep_cnt==1UL );
-  FD_TEST( fd_accdb_shmetrics( accdb )->accounts_total==3UL+1UL );
-  { /* the closed account is gone for live readers still */
-    ulong lamports; ulong dl; uchar o[ 32UL ];
-    FD_TEST( !accdb_read( accdb, parent, keys[ 3 ], &lamports, NULL, &dl, o ) );
-  }
-
-  /* Done waits for a batch the producer sent but the accdb tile has
-     not freed yet (else the sweep would free its versions first) */
-  shmem->emit_pub++;
+  /* DONE frees the keeps and the shadowing tombstone */
   fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_DONE );
   for( int k=0; k<4; k++ ) drain_background( accdb );
-  FD_TEST( fd_accdb_snapshot_sync_state( &shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_DONE );
-  FD_TEST( shmem->keep_cnt==1UL );
-  FD_TEST( fd_accdb_snap_free_kept( accdb, NULL, 0UL ) ); /* the batch lands (empty here) */
-
-  /* Done: the sweep frees the unemitted keep */
-  for( int k=0; k<4; k++ ) drain_background( accdb );
   FD_TEST( fd_accdb_snapshot_sync_state( &shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_IDLE );
-  FD_TEST( shmem->snap_gen==UINT_MAX );
-  FD_TEST( !shmem->keep_cnt );
-  FD_TEST( !fd_accdb_requests_pending( accdb ) );
+  FD_TEST( shmem->snap_gen==UINT_MAX && !shmem->keep_cnt );
   FD_TEST( fd_accdb_shmetrics( accdb )->accounts_total==3UL );
+  { ulong lamports; ulong dl; uchar o[ 32UL ]; FD_TEST( !accdb_read( accdb, f, keys[ 3 ], &lamports, NULL, &dl, o ) ); }
 
-  /* A second snapshot.  Account 0's version (3000) was rooted during
-     the first snapshot and never visited: it must enter unvisited.
-     Account 1's version (3001) was rooted during the first and is
-     emitted by the second without being superseded (one visit). */
+  /* A second snapshot: accounts 0 and 1 (3000, 3001, rooted during the
+     first) enter it unvisited, so superseding them keeps them */
   fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_START_FULL );
   drain_background( accdb );
-  uint gen2 = shmem->snap_gen;
-  keep_check( accdb, gen2, keys[ 1 ], 3001UL, 0x61, 1 );
-  fd_accdb_fork_id_t f = fd_accdb_attach_child( accdb, parent );
-  memset( fill, 0x99, KEEP_REC_SZ );
-  accdb_write( accdb, f, keys[ 0 ], 7UL, fill, KEEP_REC_SZ, owner2 );
-  fd_accdb_advance_root( accdb, f );
-  for( int k=0; k<4; k++ ) drain_background( accdb );
-  FD_TEST( shmem->keep_cnt==1UL ); /* account 0's 3000 kept, not freed */
-  keep_check( accdb, gen2, keys[ 0 ], 3000UL, 0x60, 1 );
-  for( int k=0; k<4; k++ ) drain_background( accdb );
-  FD_TEST( !shmem->keep_cnt );
+  f = snap_level( accdb, f, keys, all, (ulong[]){ 7UL, 8UL }, 2UL, 0x70 );
+  FD_TEST( shmem->keep_cnt==2UL );
   fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_DONE );
   for( int k=0; k<4; k++ ) drain_background( accdb );
-  FD_TEST( fd_accdb_snapshot_sync_state( &shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_IDLE );
+  FD_TEST( !shmem->keep_cnt && fd_accdb_shmetrics( accdb )->accounts_total==3UL );
 
-  /* A third snapshot: account 1's 3001 was visited once (emitted) by the
-     second; the flip makes it unvisited again, so superseding it now
-     keeps it rather than freeing it before this snapshot emits it */
+  test_teardown( accdb, fd );
+}
+
+/* test_snapshot_spill: with a spill file, once the scan has captured
+   its partitions, superseded versions a full snapshot holds whose
+   record is on disk in a partition the scan has not taken are spilled:
+   their offset goes to the partition's spill block (full blocks to the
+   spill file, chained) and their index entry is freed at once.  The
+   producer takes each partition's offsets exactly once; versions in a
+   taken partition are kept instead. */
+
+static void
+test_snapshot_spill( void ) {
+  int fd;
+  /* max_accounts leaves keeps_full headroom (2 levels of 2048 writes) */
+  fd_accdb_t * accdb = test_setup_ex( &fd, 16384UL, 64UL, 2048UL, 64UL, 12UL<<20, tiny_cache_fp(), 2UL, 1UL, 0UL );
+  fd_accdb_shmem_t * shmem = test_shmem_mem;
+  int spill_fd = memfd_create( "accdb_spill", 0 ); /* no O_DIRECT on memfd: same calls */
+  FD_TEST( spill_fd>=0 );
+  fd_accdb_set_spill_fd( accdb, spill_fd );
+
+  uchar keys[ KEEP_ACC_CNT ][ 32UL ];
+  for( ulong i=0UL; i<KEEP_ACC_CNT; i++ ) keep_mk_key( 100UL+i, keys[ i ] );
+  ulong all[ KEEP_ACC_CNT ] = { 0UL, 1UL, 2UL, 3UL };
+
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( accdb, SENTINEL );
+  fd_accdb_fork_id_t f = snap_level( accdb, root, keys, all, (ulong[]){ 200UL, 201UL, 202UL, 203UL }, KEEP_ACC_CNT, 0x20 );
+
   fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_START_FULL );
   drain_background( accdb );
-  uint gen3 = shmem->snap_gen;
+  uint gen = shmem->snap_gen;
+
+  /* Offsets and partitions of R's versions */
+  ulong off[ KEEP_ACC_CNT ], part[ KEEP_ACC_CNT ];
+  for( ulong i=0UL; i<KEEP_ACC_CNT; i++ ) {
+    fd_accdb_accmeta_t * m = snap_find( shmem, keys[ i ], 200UL+i );
+    FD_TEST( m );
+    off [ i ] = fd_accdb_acc_offset( m );
+    FD_TEST( FD_ACCDB_OFF_CLEAN( off[ i ] ) );
+    part[ i ] = off[ i ]/shmem->partition_sz;
+  }
+  ulong k = ULONG_MAX; /* an account in another partition than account 0 */
+  for( ulong i=1UL; i<KEEP_ACC_CNT; i++ ) if( part[ i ]!=part[ 0 ] ) k = i;
+  FD_TEST( k!=ULONG_MAX );
+
+  /* The scan captured whole partitions; it already took k's */
+  for( ulong p=0UL; p<shmem->partition_max; p++ ) fd_accdb_shmem_snap_capture( shmem, p, shmem->partition_sz );
+  static ulong taken[ FD_ACCDB_SPILL_PART_MAX ];
+  FD_TEST( spill_take( shmem, spill_fd, part[ k ], taken )==0UL );
+
+  ulong total0 = fd_accdb_shmetrics( accdb )->accounts_total;
+  f = snap_level( accdb, f, keys, (ulong[]){ 0UL, k }, (ulong[]){ 300UL, 301UL }, 2UL, 0x30 );
+  FD_TEST( shmem->spill_cnt==1UL && shmem->keep_cnt==1UL );            /* 0 spilled, k kept */
+  FD_TEST( fd_accdb_shmetrics( accdb )->accounts_total==total0+1UL );  /* 0's old entry freed */
+  FD_TEST( !snap_find( shmem, keys[ 0 ], 200UL ) );
+
+  /* Its record is still on disk at its offset (compaction holds) */
+  fd_accdb_disk_meta_t dm[1];
+  FD_TEST( pread( fd, dm, sizeof(dm), (long)off[ 0 ] )==(long)sizeof(dm) );
+  FD_TEST( !memcmp( dm->pubkey, keys[ 0 ], 32UL ) );
+
+  /* The producer takes 0's partition: its offset, once */
+  ulong n = spill_take( shmem, spill_fd, part[ 0 ], taken );
+  FD_TEST( n==1UL && taken[ 0 ]==off[ 0 ] );
+
+  /* Rewriting account 0 again: its 300 is not in the snapshot (newer
+     than R), so it is freed outright; nothing new is spilled */
+  f = snap_level( accdb, f, keys, (ulong[]){ 0UL }, (ulong[]){ 400UL }, 1UL, 0x40 );
+  FD_TEST( shmem->spill_cnt==1UL && shmem->keep_cnt==1UL );
+
+  fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_DONE );
+  for( int q=0; q<4; q++ ) drain_background( accdb );
+  FD_TEST( shmem->snap_gen==UINT_MAX && !shmem->keep_cnt );
+  (void)gen;
+
+  /* A second snapshot spills enough to fill blocks: many small
+     accounts in one partition, superseded after capture */
+# define MANY (1200UL)
+  static uchar mkeys[ MANY ][ 32UL ];
+  static ulong mlam[ MANY ];
+  for( ulong i=0UL; i<MANY; i++ ) { keep_mk_key( 5000UL+i, mkeys[ i ] ); mlam[ i ] = 1UL+i; }
   fd_accdb_fork_id_t g = fd_accdb_attach_child( accdb, f );
-  memset( fill, 0xAA, KEEP_REC_SZ );
-  accdb_write( accdb, g, keys[ 1 ], 8UL, fill, KEEP_REC_SZ, owner2 );
+  static uchar small[ 64 ];
+  for( ulong i=0UL; i<MANY; i++ ) accdb_write( accdb, g, mkeys[ i ], mlam[ i ], small, sizeof(small), owner2 );
   fd_accdb_advance_root( accdb, g );
-  for( int k=0; k<4; k++ ) drain_background( accdb );
-  FD_TEST( shmem->keep_cnt==1UL );
-  keep_check( accdb, gen3, keys[ 1 ], 3001UL, 0x61, 1 );
-  FD_TEST( !shmem->keep_cnt );
-  fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_DONE );
-  for( int k=0; k<4; k++ ) drain_background( accdb );
-  FD_TEST( fd_accdb_snapshot_sync_state( &shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_IDLE );
+  for( int q=0; q<64; q++ ) drain_background( accdb );
 
+  fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_START_FULL );
+  drain_background( accdb );
+  /* Flush the small versions to disk (tiny cache, preevict) */
+  for( int q=0; q<64; q++ ) drain_background( accdb );
+  for( ulong p=0UL; p<shmem->partition_max; p++ ) fd_accdb_shmem_snap_capture( shmem, p, shmem->partition_sz );
+  for( ulong i=0UL; i<MANY; i++ ) mlam[ i ] += 100000UL;
+  fd_accdb_fork_id_t h = fd_accdb_attach_child( accdb, g );
+  for( ulong i=0UL; i<MANY; i++ ) accdb_write( accdb, h, mkeys[ i ], mlam[ i ], small, sizeof(small), owner2 );
+  fd_accdb_advance_root( accdb, h );
+  for( int q=0; q<8; q++ ) drain_background( accdb );
+  FD_TEST( shmem->spill_cnt+shmem->keep_cnt==MANY );
+  ulong spilled = shmem->spill_cnt;
+  ulong got = 0UL;
+  for( ulong p=0UL; p<shmem->partition_max; p++ ) got += spill_take( shmem, spill_fd, p, taken );
+  FD_TEST( got==spilled );
+  FD_TEST( spilled>FD_ACCDB_SPILL_BLK_MAX );  /* small records share partitions: full blocks */
+  FD_TEST( shmem->spill_blk_cnt>0UL );         /* went to the spill file */
+  fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_DONE );
+  for( int q=0; q<4; q++ ) drain_background( accdb );
+  FD_TEST( !shmem->keep_cnt );
+# undef MANY
+
+  close( spill_fd );
   test_teardown( accdb, fd );
 }
 
@@ -3645,8 +3711,11 @@ main( int     argc,
   FD_LOG_NOTICE(( "test_release_alloc ..." ));
   test_release_alloc();
 
-  FD_LOG_NOTICE(( "test_snapshot_keeps ..." ));
-  test_snapshot_keeps();
+  FD_LOG_NOTICE(( "test_snapshot_keep ..." ));
+  test_snapshot_keep();
+
+  FD_LOG_NOTICE(( "test_snapshot_spill ..." ));
+  test_snapshot_spill();
 
   FD_LOG_NOTICE(( "success" ));
 

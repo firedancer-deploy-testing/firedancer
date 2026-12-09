@@ -13,7 +13,6 @@
 #include "../../util/pod/fd_pod.h"
 
 #include "fd_accdb.h"
-#include "../../discof/backup/fd_backup.h"
 #include "../progcache/fd_progcache.h"
 #include "../progcache/fd_progcache_clock.h"
 #include "../progcache/fd_progcache_user.h"
@@ -38,13 +37,6 @@ struct fd_accdb_tile_ctx {
   int busy;
 
   ulong seed;
-
-  /* snapzp_accdb in links: kept versions to free */
-  struct {
-    fd_wksp_t * mem;
-    ulong       chunk0;
-    ulong       wmark;
-  } in[ FD_TOPO_MAX_TILE_IN_LINKS ];
 };
 
 typedef struct fd_accdb_tile_ctx fd_accdb_tile_ctx_t;
@@ -131,28 +123,6 @@ prevent_park( fd_accdb_tile_ctx_t * ctx ) {
   return ctx->busy;
 }
 
-/* returnable_frag frees a batch of kept versions snapzp emitted
-   (fd_accdb.c "Snapshot keeps").  Leaves the frag unconsumed while a
-   deferred batch is still held. */
-
-static inline int
-returnable_frag( fd_accdb_tile_ctx_t * ctx,
-                 ulong                 in_idx,
-                 ulong                 seq     FD_PARAM_UNUSED,
-                 ulong                 sig     FD_PARAM_UNUSED,
-                 ulong                 chunk,
-                 ulong                 sz,
-                 ulong                 ctl     FD_PARAM_UNUSED,
-                 ulong                 tsorig  FD_PARAM_UNUSED,
-                 ulong                 tspub   FD_PARAM_UNUSED,
-                 fd_stem_context_t *   stem    FD_PARAM_UNUSED ) {
-  fd_startup_gate_busy( ctx->startup_gate );
-  FD_CHECK_CRIT( chunk>=ctx->in[ in_idx ].chunk0 && chunk<=ctx->in[ in_idx ].wmark && sz>=sizeof(uint), "snapzp_accdb frag out of bounds" );
-  fd_backup_emitted_msg_t const * msg = fd_chunk_to_laddr_const( ctx->in[ in_idx ].mem, chunk );
-  FD_CHECK_CRIT( msg->cnt<=FD_BACKUP_EMITTED_MAX && sz==sizeof(uint)+msg->cnt*sizeof(uint), "invalid snapzp_accdb frag" );
-  return !fd_accdb_snap_free_kept( ctx->accdb, msg->acc_idx, msg->cnt );
-}
-
 static void
 privileged_init( fd_topo_t const *      topo,
                  fd_topo_tile_t const * tile ) {
@@ -211,6 +181,7 @@ unprivileged_init( fd_topo_t const *      topo,
 
   ctx->accdb = fd_accdb_join( fd_accdb_new( _accdb, accdb_shmem, FD_ACCDB_FD_RW, external_epoch_cnt, external_epoch_slots, NULL, 0UL, 1 ) );
   FD_TEST( ctx->accdb );
+  if( FD_LIKELY( tile->accdb.snapmk_epoch_obj_id!=ULONG_MAX ) ) fd_accdb_set_spill_fd( ctx->accdb, FD_ACCDB_FD_SPILL ); /* snapshot production */
 
   ulong progcache_obj_id = fd_pod_query_ulong( topo->props, "progcache", ULONG_MAX );
   ctx->progcache_enabled = ( progcache_obj_id!=ULONG_MAX );
@@ -218,14 +189,6 @@ unprivileged_init( fd_topo_t const *      topo,
   memset( ctx->progcache_metrics, 0, sizeof(ctx->progcache_metrics) );
 
   fd_startup_gate_init( ctx->startup_gate, topo, tile->in_cnt );
-
-  for( ulong i=0UL; i<tile->in_cnt; i++ ) {
-    fd_topo_link_t const * link = &topo->links[ tile->in_link_id[ i ] ];
-    FD_TEST( !strcmp( link->name, "snapzp_accdb" ) );
-    ctx->in[ i ].mem    = topo->workspaces[ topo->objs[ link->dcache_obj_id ].wksp_id ].wksp;
-    ctx->in[ i ].chunk0 = fd_dcache_compact_chunk0( ctx->in[ i ].mem, link->dcache );
-    ctx->in[ i ].wmark  = fd_dcache_compact_wmark ( ctx->in[ i ].mem, link->dcache, link->mtu );
-  }
 
   ulong scratch_top = FD_SCRATCH_ALLOC_FINI( l, 1UL );
   if( FD_UNLIKELY( scratch_top > (ulong)scratch + scratch_footprint( tile ) ) )
@@ -238,7 +201,7 @@ populate_allowed_seccomp( fd_topo_t const *      topo,
                           ulong                  out_cnt,
                           struct sock_filter *   out ) {
   (void)topo; (void)tile;
-  populate_sock_filter_policy_fd_accdb_tile( out_cnt, out, (uint)fd_log_private_logfile_fd(), (uint)FD_ACCDB_FD_RW );
+  populate_sock_filter_policy_fd_accdb_tile( out_cnt, out, (uint)fd_log_private_logfile_fd(), (uint)FD_ACCDB_FD_RW, (uint)FD_ACCDB_FD_SPILL );
   return sock_filter_policy_fd_accdb_tile_instr_cnt;
 }
 
@@ -247,15 +210,17 @@ populate_allowed_fds( fd_topo_t const *      topo,
                       fd_topo_tile_t const * tile,
                       ulong                  out_fds_cnt,
                       int *                  out_fds ) {
-  (void)topo; (void)tile;
+  (void)topo;
 
-  if( FD_UNLIKELY( out_fds_cnt<3UL ) ) FD_LOG_ERR(( "out_fds_cnt %lu", out_fds_cnt ));
+  if( FD_UNLIKELY( out_fds_cnt<4UL ) ) FD_LOG_ERR(( "out_fds_cnt %lu", out_fds_cnt ));
 
   ulong out_cnt = 0UL;
   out_fds[ out_cnt++ ] = 2; /* stderr */
   if( FD_LIKELY( -1!=fd_log_private_logfile_fd() ) )
     out_fds[ out_cnt++ ] = fd_log_private_logfile_fd(); /* logfile */
   out_fds[ out_cnt++ ] = FD_ACCDB_FD_RW; /* accounts db fd */
+  if( FD_LIKELY( tile->accdb.snapmk_epoch_obj_id!=ULONG_MAX ) )
+    out_fds[ out_cnt++ ] = FD_ACCDB_FD_SPILL; /* snapshot spill file */
   return out_cnt;
 }
 
@@ -268,7 +233,6 @@ populate_allowed_fds( fd_topo_t const *      topo,
 #define STEM_CALLBACK_METRICS_WRITE metrics_write
 #define STEM_CALLBACK_PREVENT_PARK  prevent_park
 #define STEM_CALLBACK_BEFORE_CREDIT before_credit
-#define STEM_CALLBACK_RETURNABLE_FRAG returnable_frag
 
 #include "../../disco/stem/fd_stem.c"
 

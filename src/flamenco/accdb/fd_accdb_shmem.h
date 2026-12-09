@@ -74,6 +74,36 @@ struct fd_accdb_metrics {
 
 typedef struct fd_accdb_metrics fd_accdb_metrics_t;
 
+/* Snapshot spill (fd_accdb.c "Snapshot spill").  While a full snapshot
+   runs, rooting writes the file offsets of records the snapshot still
+   holds, but no index entry points at anymore, to the spill file
+   (FD_ACCDB_FD_SPILL, O_DIRECT), a block per partition at a time.  A
+   partition's blocks chain backwards. */
+
+#define FD_ACCDB_SPILL_BLK_SZ  (4096UL)
+#define FD_ACCDB_SPILL_BLK_MAX ( (FD_ACCDB_SPILL_BLK_SZ-8UL)/sizeof(ulong) ) /* 511 */
+
+/* FD_ACCDB_SPILL_PART_MAX bounds the offsets spilled for one partition:
+   the producer sorts them in memory (8 B each, 32 MiB).  Past it,
+   rooting keeps the version in the index instead. */
+
+#define FD_ACCDB_SPILL_PART_MAX (1UL<<22)
+
+/* FD_ACCDB_SPILL_FILE_MAX bounds the spill file (512M offsets).  It is
+   allocated as it fills, and never shrunk. */
+
+#define FD_ACCDB_SPILL_FILE_MAX (4UL<<30)
+
+struct fd_accdb_spill_blk {
+  uint  prev;                          /* previous block of the partition +1, 0 if none */
+  uint  cnt;                           /* entries in off */
+  ulong off[ FD_ACCDB_SPILL_BLK_MAX ]; /* accdb file offsets of record headers */
+};
+
+typedef struct fd_accdb_spill_blk fd_accdb_spill_blk_t;
+
+FD_STATIC_ASSERT( sizeof(fd_accdb_spill_blk_t)==FD_ACCDB_SPILL_BLK_SZ, layout );
+
 /* fd_accdb_disk_meta_t is the on-disk account revision header.  A
    record is self-describing (everything an account holds), so readers
    of the file need not consult the index for the account's fields.
@@ -208,12 +238,36 @@ fd_accdb_shmem_writer_barrier_poll( fd_accdb_shmem_t const *          accdb,
 ulong const *
 fd_accdb_shmem_snapshot_sync( fd_accdb_shmem_t const * accdb );
 
+/* fd_accdb_shmem_snap_capture records that the running full snapshot's
+   disk scan reads the first sz bytes of partition_idx, and lets rooting
+   spill superseded versions there (fd_accdb.c "Snapshot spill").
+   Called by the producer at capture, for each partition it reads, once
+   the cache pass (which finds versions by index entry) is over. */
+
+void
+fd_accdb_shmem_snap_capture( fd_accdb_shmem_t * accdb,
+                             ulong              partition_idx,
+                             ulong              sz );
+
+/* fd_accdb_shmem_snap_take is called by the producer before it reads
+   partition_idx: it takes the partition's spilled offsets, and rooting
+   spills nothing more for it.  Copies the unwritten block's offsets to
+   out_off (room for FD_ACCDB_SPILL_BLK_MAX), sets *out_cnt, and returns
+   the partition's last written block (+1, 0 if none); older blocks
+   chain backwards (fd_accdb_spill_blk_t prev).  Every offset rooting
+   spilled for the partition is in exactly one of these. */
+
+uint
+fd_accdb_shmem_snap_take( fd_accdb_shmem_t * accdb,
+                          ulong              partition_idx,
+                          ulong *            out_off,
+                          ulong *            out_cnt );
+
 /* fd_accdb_shmem_snap_scanned tells compaction that the running full
    snapshot's disk scan is done with partition_idx: every record in it
-   has been resolved against the index, or the scan does not read it.
+   the snapshot holds has been resolved, or the scan does not read it.
    Compaction holds a partition until then (fd_accdb.c "Snapshot
-   keeps").  Called by the snapshot producer while snapshot_sync is
-   RUNNING. */
+   spill").  Called by the producer while snapshot_sync is RUNNING. */
 
 void
 fd_accdb_shmem_snap_scanned( fd_accdb_shmem_t * accdb,

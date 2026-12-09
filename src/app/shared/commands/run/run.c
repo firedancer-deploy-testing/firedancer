@@ -377,6 +377,7 @@ main_pid_namespace( void * _args ) {
   }
 
   initialize_accdb_fd( config );
+  initialize_accdb_spill_fd( config );
   initialize_epoch_credits_fd( config );
   initialize_cost_tracker_fd( config );
   initialize_vote_stakes_fd( config );
@@ -385,6 +386,7 @@ main_pid_namespace( void * _args ) {
   initialize_store_fds( config );
   ulong store_obj_id = fd_pod_query_ulong( config->topo.props, "store", ULONG_MAX );
   int   has_store     = store_obj_id!=ULONG_MAX;
+  int   has_snapmk    = fd_topo_find_tile( &config->topo, "snapmk", 0UL )!=ULONG_MAX; /* accdb snapshot spill fd */
   ulong snap_max                = 0UL;
   int   snapshot_upload_enabled = 0;
   int   snapshot_dio_enabled    = 0;
@@ -478,6 +480,12 @@ main_pid_namespace( void * _args ) {
           if( FD_UNLIKELY( -1==fcntl( FD_ACCDB_FD_RO, F_SETFD, 0 ) ) ) FD_LOG_ERR(( "fcntl(F_SETFD,0) failed (%i-%s)", errno, fd_io_strerror( errno ) ));
         } else {
           if( FD_UNLIKELY( -1==fcntl( FD_ACCDB_FD_RO, F_SETFD, FD_CLOEXEC ) ) ) FD_LOG_ERR(( "fcntl(F_SETFD,FD_CLOEXEC) failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+        }
+
+        if( FD_UNLIKELY( has_snapmk ) ) {
+          int tile_uses_spill = !strcmp( tile->name, "accdb" ) || !strcmp( tile->name, "snapmk" );
+          if( FD_UNLIKELY( -1==fcntl( FD_ACCDB_FD_SPILL, F_SETFD, tile_uses_spill ? 0 : FD_CLOEXEC ) ) )
+            FD_LOG_ERR(( "fcntl(FD_ACCDB_FD_SPILL,F_SETFD) failed (%i-%s)", errno, fd_io_strerror( errno ) ));
         }
 
         ulong txncache_obj_id    = fd_pod_query_ulong( config->topo.props, "txncache", ULONG_MAX );
@@ -590,6 +598,8 @@ main_pid_namespace( void * _args ) {
     if( FD_UNLIKELY( -1==close( FD_ACCDB_FD_RW ) ) ) FD_LOG_ERR(( "close() failed (%i-%s)", errno, fd_io_strerror( errno ) ));
     if( FD_UNLIKELY( -1==close( FD_ACCDB_FD_RO ) ) ) FD_LOG_ERR(( "close() failed (%i-%s)", errno, fd_io_strerror( errno ) ));
     if( FD_UNLIKELY( -1==close( FD_TXNCACHE_FD ) ) ) FD_LOG_ERR(( "close() failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+    if( FD_UNLIKELY( has_snapmk ) )
+      if( FD_UNLIKELY( -1==close( FD_ACCDB_FD_SPILL ) ) ) FD_LOG_ERR(( "close() failed (%i-%s)", errno, fd_io_strerror( errno ) ));
     if( FD_LIKELY( has_store ) ) {
       if( FD_UNLIKELY( -1==close( FD_STORE_FD_RW ) ) ) FD_LOG_ERR(( "close() failed (%i-%s)", errno, fd_io_strerror( errno ) ));
       if( FD_UNLIKELY( -1==close( FD_STORE_FD_RO ) ) ) FD_LOG_ERR(( "close() failed (%i-%s)", errno, fd_io_strerror( errno ) ));
@@ -1249,6 +1259,24 @@ initialize_stake_delegations_fd( config_t const * config ) {
     if( FD_UNLIKELY( -1==dup2( spill_fd, FD_STAKE_DELEGATIONS_FD ) ) ) FD_LOG_ERR(( "dup2() failed (%i-%s)", errno, fd_io_strerror( errno ) ));
     if( FD_UNLIKELY( -1==close( spill_fd ) ) ) FD_LOG_ERR(( "close() failed (%i-%s)", errno, fd_io_strerror( errno ) ));
   }
+}
+
+/* initialize_accdb_spill_fd opens the accdb snapshot spill file
+   (fd_accdb.c "Snapshot spill") next to accounts.db, unlinked: offsets
+   the accdb tile writes while a snapshot is produced and snapmk reads
+   back, O_DIRECT so they stay out of the page cache accdb relies on.
+   Only with snapshot production. */
+
+void
+initialize_accdb_spill_fd( config_t const * config ) {
+  if( FD_LIKELY( fd_topo_find_tile( &config->topo, "snapmk", 0UL )==ULONG_MAX ) ) return;
+  char spill_path[ PATH_MAX ];
+  FD_TEST( fd_cstr_printf_check( spill_path, sizeof(spill_path), NULL, "%s.snapspill", config->paths.accounts ) );
+  int spill_fd = open( spill_path, O_RDWR|O_CREAT|O_TRUNC|O_NOATIME|O_DIRECT, S_IRUSR|S_IWUSR );
+  if( FD_UNLIKELY( -1==spill_fd ) ) FD_LOG_ERR(( "failed to open %s (%i-%s)", spill_path, errno, fd_io_strerror( errno ) ));
+  if( FD_UNLIKELY( -1==unlink( spill_path ) ) ) FD_LOG_ERR(( "unlink(%s) failed (%i-%s)", spill_path, errno, fd_io_strerror( errno ) ));
+  if( FD_UNLIKELY( -1==dup2( spill_fd, FD_ACCDB_FD_SPILL ) ) ) FD_LOG_ERR(( "dup2() failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+  if( FD_UNLIKELY( -1==close( spill_fd ) ) ) FD_LOG_ERR(( "close() failed (%i-%s)", errno, fd_io_strerror( errno ) ));
 }
 
 void

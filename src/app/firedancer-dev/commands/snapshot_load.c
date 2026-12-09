@@ -481,6 +481,7 @@ snapshot_load_cmd_fn( args_t *   args,
   run_firedancer_init( config, 1, 0 );
 
   initialize_accdb_fd( config );
+  initialize_accdb_spill_fd( config );
   initialize_epoch_credits_fd( config );
   initialize_cost_tracker_fd( config );
   initialize_vote_stakes_fd( config );

@@ -313,9 +313,9 @@ FD_STATIC_ASSERT( offsetof(fd_accdb_accmeta_t, data)==offsetof(fd_accdb_accmeta_
        loaded may already point into the stack, so it restarts from the
        chain head.  Cleared only when the accmeta is reinitialized from
        the pool.
-     - visit (bit 29): the free handshake between rooting and the
-       snapshot producer for versions a running snapshot still needs
-       (fd_accdb.c "Snapshot keeps", fd_accdb_snap_visit).
+     - visit (bit 29): set by the snapshot producer once the running
+       full snapshot holds the version, read by rooting (fd_accdb.c
+       "Snapshot spill", fd_accdb_snap_visit).
 
    The on-disk fd_accdb_disk_meta_t.size is only the raw data length,
    written via FD_ACCDB_SIZE_DATA.  It includes neither the executable
@@ -684,33 +684,46 @@ struct fd_accdb_shmem_private {
      FD_ACCDB_SNAPSHOT_SYNC_* */
   ulong snapshot_sync __attribute__((aligned(64)));
 
-  /* Snapshot keeps (fd_accdb.c "Snapshot keeps").
+  /* Snapshot spill (fd_accdb.c "Snapshot spill").  Accdb tile only
+     unless noted.
 
-     snap_gen     root generation of the running full snapshot, UINT_MAX
-                  when none.  Accdb tile only (set on START, cleared on
-                  DONE).
-     snap_visit   value of the visit bit meaning "visited" for the
-                  running snapshot (the other value means not yet).
-                  Accdb tile only; flipped on START, so a version
-                  rooted after it starts is born unvisited for the next.
-     keep_cnt     versions kept for it (visited by rooting, not yet by
-                  the producer).  Accdb tile only.
-     snap_scanned bit p set: the producer's disk scan has resolved
-                  every record of partition p, or does not read it.
-                  Compaction holds unscanned partitions.  Cleared on
-                  START; set by the producer (fd_accdb_shmem_snap_scanned).
-     emit_pub     batches of kept versions the producer sent to be freed
-                  (fd_accdb_snap_free_kept), counted before sending.
-     emit_done    of those, batches freed.  Accdb tile only.  DONE
-                  waits for emit_done==emit_pub: a batch still in
-                  flight would otherwise be swept, then freed again. */
+     snap_gen       root generation of the running full snapshot,
+                    UINT_MAX when none (set on START, cleared on DONE).
+     snap_visit     value of the visit bit meaning "in the snapshot" for
+                    the running snapshot.  Flipped on START, so every
+                    rooted version starts out unvisited (rooting and
+                    snapshot load set the other value).
+     snap_cap_sz    per partition, the bytes the scan reads, in 4 KiB
+                    units (set by the producer at capture, once the
+                    cache pass is over; 0 until then: no spilling).
+     snap_scanned   bit p: the scan is done with partition p, or does
+                    not read it (set by the producer).  Compaction holds
+                    the other partitions while a snapshot runs.
+     spill_state    per partition, FD_ACCDB_SPILL_STATE( head, cnt ):
+                    its last written spill block (+1, 0: none) and the
+                    entries in its unwritten block (spill_buf_off), or
+                    cnt FD_ACCDB_SPILL_TAKEN once the producer took them
+                    (fd_accdb_shmem_snap_take).  Changed by CAS/XCHG.
+     spill_part_cnt per partition, offsets spilled for it.
+     spill_buf_off  shmem offset of the unwritten blocks, one per
+                    partition.
+     spill_blk_cnt  spill file blocks written this snapshot.
+     spill_blk_fal  spill file blocks allocated (never shrinks).
+     spill_cnt      offsets spilled this snapshot (stats).
+     keep_cnt       versions kept in the index for the snapshot instead
+                    (fd_accdb.c snap_spill says when). */
 
   uint  snap_gen;
   uint  snap_visit;
+  ulong spill_buf_off;
+  ulong spill_blk_cnt;
+  ulong spill_blk_fal;
+  ulong spill_cnt;
   ulong keep_cnt;
-  ulong emit_done;
-  ulong emit_pub __attribute__((aligned(64)));
-  ulong snap_scanned[ FD_ACCDB_PARTITION_CNT_MAX/64UL ] __attribute__((aligned(64)));
+  ulong snap_scanned  [ FD_ACCDB_PARTITION_CNT_MAX/64UL ] __attribute__((aligned(64)));
+  ulong spill_state   [ FD_ACCDB_PARTITION_CNT_MAX ];
+  uint  spill_part_cnt[ FD_ACCDB_PARTITION_CNT_MAX ];
+  uint  snap_cap_sz   [ FD_ACCDB_PARTITION_CNT_MAX ];
 
   /* Each joiner epoch is padded to a full cache line to prevent
      false sharing between joiners writing to adjacent slots. */
@@ -839,14 +852,32 @@ fd_accdb_shmem_cache_alloc_reset( fd_accdb_shmem_t * shmem ) {
   }
 }
 
-/* fd_accdb_shmem_snap_reset clears the snapshot keep state. */
+/* Spill state word (spill_state): (head<<32)|cnt. */
+
+#define FD_ACCDB_SPILL_STATE(head,cnt) ( ( (ulong)(uint)(head)<<32 ) | (ulong)(uint)(cnt) )
+#define FD_ACCDB_SPILL_HEAD(state)     ( (uint)( (state)>>32 ) )
+#define FD_ACCDB_SPILL_CNT(state)      ( (uint)(state) )
+#define FD_ACCDB_SPILL_TAKEN           (UINT_MAX)
+
+static inline fd_accdb_spill_blk_t *
+fd_accdb_shmem_spill_buf( fd_accdb_shmem_t const * shmem,
+                          ulong                    partition_idx ) {
+  return (fd_accdb_spill_blk_t *)( (ulong)shmem + shmem->spill_buf_off ) + partition_idx;
+}
+
+/* fd_accdb_shmem_snap_reset clears the snapshot spill state (the spill
+   file is kept, and overwritten by the next snapshot). */
 
 static inline void
 fd_accdb_shmem_snap_reset( fd_accdb_shmem_t * shmem ) {
-  shmem->snap_gen    = UINT_MAX;
-  shmem->snap_visit  = 0U;
-  shmem->keep_cnt    = 0UL;
-  memset( shmem->snap_scanned, 0, sizeof(shmem->snap_scanned) );
+  shmem->snap_gen      = UINT_MAX;
+  shmem->spill_blk_cnt = 0UL;
+  shmem->spill_cnt     = 0UL;
+  shmem->keep_cnt      = 0UL;
+  memset( shmem->snap_scanned,   0, sizeof(shmem->snap_scanned)   );
+  memset( shmem->spill_state,    0, sizeof(shmem->spill_state)    );
+  memset( shmem->spill_part_cnt, 0, sizeof(shmem->spill_part_cnt) );
+  memset( shmem->snap_cap_sz,    0, sizeof(shmem->snap_cap_sz)    );
 }
 
 /* fd_accdb_shmem_snap_is_scanned returns 1 if the running snapshot's
@@ -858,23 +889,25 @@ fd_accdb_shmem_snap_is_scanned( fd_accdb_shmem_t const * shmem,
   return (int)( ( FD_VOLATILE_CONST( shmem->snap_scanned[ partition_idx>>6 ] )>>(partition_idx&63UL) ) & 1UL );
 }
 
-/* fd_accdb_snap_visit marks version m visited for the running snapshot
-   (whose visit value is visit, shmem->snap_visit) and returns 1 if it
-   was already visited, i.e. the other party (rooting or the snapshot
-   producer) got there first and m may now be freed ("Snapshot keeps"
-   in fd_accdb.c). */
+/* fd_accdb_snap_visit sets version m's visit bit to visit (the
+   running snapshot's "in the snapshot" value, shmem->snap_visit, or for
+   rooting, the next snapshot's "not yet" value).  One atomic RMW of the
+   data word (fd_accdb.c "Data word"). */
 
-static inline int
+static inline void
 fd_accdb_snap_visit( fd_accdb_accmeta_t * m,
                      uint                 visit ) {
-  ulong want = visit ? FD_ACCDB_DATA( 0U, FD_ACCDB_SIZE_VISIT_BIT ) : 0UL;
-  ulong old  = FD_VOLATILE_CONST( m->data );
-  for(;;) {
-    if( ( old & FD_ACCDB_DATA( 0U, FD_ACCDB_SIZE_VISIT_BIT ) )==want ) return 1;
-    ulong seen = FD_ATOMIC_CAS( &m->data, old, old ^ FD_ACCDB_DATA( 0U, FD_ACCDB_SIZE_VISIT_BIT ) );
-    if( FD_LIKELY( seen==old ) ) return 0;
-    old = seen;
-  }
+  ulong bit = FD_ACCDB_DATA( 0U, FD_ACCDB_SIZE_VISIT_BIT );
+  if( visit ) FD_ATOMIC_FETCH_AND_OR ( &m->data,  bit );
+  else        FD_ATOMIC_FETCH_AND_AND( &m->data, ~bit );
+}
+
+/* fd_accdb_snap_visited returns 1 if m's visit bit is visit. */
+
+static inline int
+fd_accdb_snap_visited( fd_accdb_accmeta_t const * m,
+                       uint                       visit ) {
+  return FD_ACCDB_SIZE_VISIT( FD_ACCDB_DATA_ES( FD_VOLATILE_CONST( m->data ) ) )==!!visit;
 }
 
 FD_PROTOTYPES_BEGIN

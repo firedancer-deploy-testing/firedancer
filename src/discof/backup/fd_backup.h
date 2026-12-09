@@ -117,19 +117,12 @@ struct fd_backup_delta_msg {
 
 typedef struct fd_backup_delta_msg fd_backup_delta_msg_t;
 
-/* fd_backup_emitted_msg_t (snapzp_accdb link) is a batch of account
-   index entries snapzp put in the snapshot and that rooting kept for
-   it, for the accdb tile to free (fd_accdb.c "Snapshot keeps"). */
+/* FD_BACKUP_ACC_IDX_SPILLED is the acc_idx of a disk record emitted
+   because its offset was spilled (fd_accdb.c "Snapshot spill"): no
+   index entry points at it anymore.  accdb keeps max_accounts below
+   UINT_MAX-1. */
 
-/* One input frag emits at most this many accounts */
-#define FD_BACKUP_EMITTED_MAX (FD_BACKUP_CACHE_PARA>FD_BACKUP_DISK_PARA ? FD_BACKUP_CACHE_PARA : FD_BACKUP_DISK_PARA)
-
-struct fd_backup_emitted_msg {
-  uint cnt;
-  uint acc_idx[ FD_BACKUP_EMITTED_MAX ];
-};
-
-typedef struct fd_backup_emitted_msg fd_backup_emitted_msg_t;
+#define FD_BACKUP_ACC_IDX_SPILLED (UINT_MAX-1U)
 
 /* fd_backup_frag_t is only used to determine MTU of link */
 
