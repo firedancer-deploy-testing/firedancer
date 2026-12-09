@@ -563,8 +563,8 @@ msg_acc_cache( fd_snapzp_t *                 ctx,
 
 }
 
-/* delta_ord_t orders an incremental batch's reads by file offset
-   (0: in a cache line or not found, read first). */
+/* delta_ord_sort orders an incremental batch's reads by file offset
+   (key<<8|i; key 0: in a cache line or not found, read first). */
 
 #define SORT_NAME        delta_ord_sort
 #define SORT_KEY_T       ulong

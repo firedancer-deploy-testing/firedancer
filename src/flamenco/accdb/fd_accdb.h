@@ -118,7 +118,7 @@ fd_accdb_join( void * shaccdb );
    accordingly, the same way it does for in-shmem joiner_epochs[].
 
    Only fd_accdb_read_one_nocache, fd_accdb_read_one_snap,
-   fd_accdb_read_one_meta, fd_accdb_exists, fd_accdb_lamports,
+   fd_accdb_read_one_incr, fd_accdb_snap_locate, fd_accdb_read_one_meta, fd_accdb_exists, fd_accdb_lamports,
    fd_accdb_data_len, and fd_accdb_metrics are supported on a readonly
    join; any other API is undefined behavior. */
 
@@ -560,8 +560,8 @@ fd_accdb_read_one_incr( fd_accdb_t *  accdb,
 /* fd_accdb_snap_locate looks up the versions of the cnt pubkeys a
    snapshot of root generation snap_gen holds, in lock-step (the cache
    misses overlap), and sets out_key[i] to the file offset of pubkey
-   i's record, or 0 if it is not on disk yet (or not found).  A hint,
-   to order the reads by (fd_accdb_read_one_snap): it also warms the
+   i's record, or 0 if it is not on disk yet (or not found).  A hint
+   to order reads by (fd_accdb_read_one_incr), which also warms the
    lookups.  Read-only joins may call it. */
 
 void

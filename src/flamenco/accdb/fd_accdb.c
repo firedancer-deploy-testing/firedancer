@@ -1938,8 +1938,7 @@ incr_hold_find( fd_accdb_t *  accdb,
 /* incr_hold hands version m, the one delta entry delta_idx holds for
    the running incremental, over by its hold word ("Snapshot spill").
    Returns 1 if m may be freed (handed over, or the producer is done
-   with it), 0 if it must be kept instead.  Rooting and compaction run
-   on the same thread (fd_accdb_background). */
+   with it), 0 if it must be kept instead. */
 
 static int
 incr_hold( fd_accdb_t *               accdb,
@@ -1967,9 +1966,9 @@ incr_hold( fd_accdb_t *               accdb,
 }
 
 /* snap_prefetch prefetches, for the cnt accs in acc_idx about to be
-   rooted, the snapshot state of the version each usually supersedes
-   (the next on its chain, prefetched by chain_prewalk): its partition's
-   spill state, or for an incremental its partition. */
+   rooted during a full snapshot, the spill state of the partition of
+   the version each usually supersedes (the next on its chain,
+   prefetched by chain_prewalk). */
 
 static void
 snap_prefetch( fd_accdb_t * accdb,
@@ -1981,9 +1980,7 @@ snap_prefetch( fd_accdb_t * accdb,
     if( FD_UNLIKELY( next==UINT_MAX ) ) continue;
     ulong off = fd_accdb_acc_offset( &accdb->acc_pool[ next ] );
     if( FD_UNLIKELY( !FD_ACCDB_OFF_CLEAN( off ) || off==FD_ACCDB_OFF_DEAD ) ) continue;
-    ulong p = off/shmem->partition_sz;
-    if( shmem->snap_incr ) __builtin_prefetch( partition_pool_ele( accdb->partition_pool, p ), 0, 3 );
-    else                   __builtin_prefetch( &shmem->spill_state[ p ], 0, 3 );
+    __builtin_prefetch( &shmem->spill_state[ off/shmem->partition_sz ], 0, 3 );
   }
 }
 
@@ -2296,7 +2293,7 @@ root_level( fd_accdb_t *       accdb,
       uint  delta_cidx[ CHAIN_PREWALK_W ];
       chain_prewalk( accdb, accs+off, cnt, 0, map_idxs );
       delta_prefetch( accdb, accs+off, cnt, delta_cidx );
-      if( FD_UNLIKELY( accdb->shmem->snap_gen!=UINT_MAX ) ) snap_prefetch( accdb, accs+off, cnt );
+      if( FD_UNLIKELY( accdb->shmem->snap_gen!=UINT_MAX && !accdb->shmem->snap_incr ) ) snap_prefetch( accdb, accs+off, cnt );
       for( ulong w=0UL; w<cnt; w++ ) {
         uint                 new_acc_idx = accs[ off+w ];
         fd_accdb_accmeta_t * new_acc     = &accdb->acc_pool[ new_acc_idx ];
