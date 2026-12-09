@@ -2481,10 +2481,19 @@ fd_accdb_acquire_inner( fd_accdb_t *          accdb,
   //   acquire_a also reserves one per account in every class for
   //   programdata; acquire_b keeps what it needs and gives back the rest.
 
-  /* Count what each class needs */
+  /* Count what each class needs.  large_reads counts the read lines in
+     the largest class; together with that class's programdata
+     placeholders they are bounded by the caller's loaded accounts data
+     size budget (see fd_accdb_cache_min_reserved_tbl), which the
+     executor enforces before acquiring. */
   ulong need[ FD_ACCDB_CACHE_CLASS_CNT ] = {0};
+  ulong large_reads = 0UL;
   for( ulong i=0UL; i<pubkeys_cnt; i++ ) {
-    if( FD_LIKELY( acc[ i ]!=UINT_MAX ) ) need[ fd_accdb_cache_class( FD_ACCDB_SIZE_DATA( accdb->acc_pool[ acc[ i ] ].executable_size ) ) ]++;
+    if( FD_LIKELY( acc[ i ]!=UINT_MAX ) ) {
+      ulong cls = fd_accdb_cache_class( FD_ACCDB_SIZE_DATA( accdb->acc_pool[ acc[ i ] ].executable_size ) );
+      need[ cls ]++;
+      large_reads += (ulong)(cls==FD_ACCDB_CACHE_CLASS_CNT-1UL);
+    }
     need[ FD_ACCDB_CACHE_CLASS_CNT-1UL ] += (ulong)!!writable[ i ];
   }
   for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) need[ c ] = fd_ulong_if( res_tracked( accdb, c ), need[ c ], 0UL );
@@ -2499,9 +2508,17 @@ fd_accdb_acquire_inner( fd_accdb_t *          accdb,
       accdb->res_extra[ c ]  = 0UL;
     }
   } else {
-    ulong extra = reservation_type==RESERVATION_TYPE_MAYBE_PROGRAMDATA ? pubkeys_cnt : 0UL;
+    ulong extra       = reservation_type==RESERVATION_TYPE_MAYBE_PROGRAMDATA ? pubkeys_cnt : 0UL;
+    /* The staging class's minimum reservation is one staging line per
+       acquirable account plus the read line / placeholder budget, so
+       the budget is that less the staging lines. */
+    ulong large_cap    = accdb->shmem->cache_min_reserved_tbl[ FD_ACCDB_CACHE_STAGING_CLASS ] - (accdb->shmem->cache_min_reserved+1UL)/2UL;
+    ulong extra_large  = fd_ulong_min( extra, fd_ulong_sat_sub( large_cap, large_reads ) );
     ulong take[ FD_ACCDB_CACHE_CLASS_CNT ];
-    for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) take[ c ] = need[ c ] + fd_ulong_if( res_tracked( accdb, c ), extra, 0UL );
+    for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
+      ulong extra_c = c==FD_ACCDB_CACHE_CLASS_CNT-1UL ? extra_large : extra;
+      take[ c ] = need[ c ] + fd_ulong_if( res_tracked( accdb, c ), extra_c, 0UL );
+    }
     for(;;) {
       ulong failed = ULONG_MAX;
       for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {

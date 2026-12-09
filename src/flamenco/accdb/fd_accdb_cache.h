@@ -61,8 +61,9 @@
    in the staging class only a staging line for each writable account.
    So a class needs 2 lines per acquirable account: that is
    min_reserved, for a transaction or for a bundle of
-   FD_ACCDB_MAX_TXN_PER_ACQUIRE transactions acquired at once.  The
-   staging class needs a third, see fd_accdb_cache_min_reserved_tbl. */
+   FD_ACCDB_MAX_TXN_PER_ACQUIRE transactions acquired at once.  See
+   fd_accdb_cache_min_reserved_tbl for how the loaded accounts data
+   size limit lowers that for the largest class. */
 
 #define FD_ACCDB_CACHE_MIN_RESERVED_TXN    (2UL*FD_ACCDB_MAX_TX_ACCOUNT_LOCKS)
 #define FD_ACCDB_CACHE_MIN_RESERVED_BUNDLE (2UL*FD_ACCDB_MAX_ACQUIRE_CNT)
@@ -70,6 +71,8 @@
 /* Every writable account's working copy is a line of the largest
    class, since a write may grow it to FD_RUNTIME_ACC_SZ_MAX. */
 #define FD_ACCDB_CACHE_STAGING_CLASS   (FD_ACCDB_CACHE_CLASS_CNT-1UL)
+
+#define FD_ACCDB_CACHE_LOADED_DATA_MAX (64UL<<20) /* mirrors FD_VM_LOADED_ACCOUNTS_DATA_SIZE_LIMIT */
 
 FD_FN_CONST static inline ulong
 fd_accdb_cache_default_min_reserved( int bundle_enabled ) {
@@ -89,16 +92,25 @@ static const ulong fd_accdb_cache_slot_sz[ FD_ACCDB_CACHE_CLASS_CNT ] = {
 
 /* fd_accdb_cache_min_reserved_tbl fills tbl[c] with the fewest lines
    class c needs so one worst-case acquire of min_reserved/2 accounts
-   always fits: min_reserved, plus one staging line per account in the
-   staging class.  Bundles disabled: 192 for classes 0..6 and 288 for
-   class 7 (~3.03 GiB); enabled: 960 and 1440 (~15.16 GiB). */
+   always fits.  A transaction loads at most FD_ACCDB_CACHE_LOADED_DATA_MAX
+   bytes, programdata included, so an acquire of txn_cnt transactions
+   loads at most txn_cnt*(limit/smallest account of the class) accounts
+   of class c; the read lines and placeholders of class c are bounded
+   by that as well as by min_reserved.  Only the largest class is
+   affected: 64 MiB holds 63 accounts of over 1 MiB, so a transaction
+   needs 63 and a bundle 315 there, plus one staging line per account.
+   Bundles disabled: 192 for classes 0..6 and 96+63 = 159 for class 7
+   (~1.77 GiB); enabled: 960 and 480+315 = 795 (~8.86 GiB). */
 
 static inline void
 fd_accdb_cache_min_reserved_tbl( ulong min_reserved,
                                  ulong tbl[ FD_ACCDB_CACHE_CLASS_CNT ] ) {
   ulong acct_max = (min_reserved+1UL)/2UL;
+  ulong txn_cnt  = (acct_max+FD_ACCDB_MAX_TX_ACCOUNT_LOCKS-1UL)/FD_ACCDB_MAX_TX_ACCOUNT_LOCKS;
   for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
-    tbl[ c ] = min_reserved + fd_ulong_if( c==FD_ACCDB_CACHE_STAGING_CLASS, acct_max, 0UL );
+    ulong min_data_sz = c ? fd_accdb_cache_slot_sz[ c-1UL ]-FD_ACCDB_CACHE_META_SZ+1UL : 1UL;
+    ulong loadable    = txn_cnt*(FD_ACCDB_CACHE_LOADED_DATA_MAX/min_data_sz);
+    tbl[ c ] = fd_ulong_min( min_reserved, loadable ) + fd_ulong_if( c==FD_ACCDB_CACHE_STAGING_CLASS, acct_max, 0UL );
   }
 }
 

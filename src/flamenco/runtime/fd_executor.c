@@ -1429,14 +1429,20 @@ fd_executor_setup_accounts_for_txn( fd_runtime_t *      runtime,
     if( FD_UNLIKELY( fd_runtime_find_index_of_account( txn_out, programdata_key )!=ULONG_MAX ) ) continue;
 
     FD_TEST( bank->parent_accdb_fork_id.val!=USHORT_MAX );
-    if( FD_UNLIKELY( !fd_accdb_exists( runtime->accdb, bank->parent_accdb_fork_id, programdata_key->uc ) ) ) {
+    if( FD_UNLIKELY( !fd_accdb_exists( runtime->accdb, bank->parent_accdb_fork_id, programdata_key->uc ) ||
+                     fd_accdb_data_len( runtime->accdb, bank->accdb_fork_id, programdata_key->uc )<
+                     fd_accdb_data_len( runtime->accdb, bank->parent_accdb_fork_id, programdata_key->uc ) ) ) {
       int   skip_pd  = 0;
       ulong skip_len = 0UL;
       ulong skip_lamports = 0UL;
       /* Record only a PD that is live on the current fork.  A dead one
          (created and closed within this slot) must contribute nothing,
          matching Agave, whose load_account returns None for a
-         zero-lamport account. */
+         zero-lamport account.  A PD that shrank this slot (only Close
+         does that, possibly followed by a revive or redeploy) is
+         recorded the same way rather than acquired: its parent copy is
+         larger than the current size summed below, and the accdb cache
+         reservation for acquire_b relies on that sum. */
       if( fd_accdb_probe_pd_this_fork( runtime->accdb, bank->accdb_fork_id, programdata_key->uc, &skip_pd, &skip_len, &skip_lamports ) && skip_lamports ) {
         ushort s = txn_out->accounts.executable_skipped_cnt++;
         txn_out->accounts.executable_skipped_key[ s ] = *programdata_key;
