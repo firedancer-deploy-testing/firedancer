@@ -579,16 +579,12 @@ fd_vm_init(
    ulong                     entry_pc,
    ulong const *             calldests,
    ulong                     sbpf_version,
-   fd_sbpf_syscalls_t *      syscalls,
    fd_vm_trace_t *           trace,
    fd_sha256_t *             sha,
    fd_vm_input_region_t *    mem_regions,
    uint                      mem_regions_cnt,
    fd_vm_acc_region_meta_t * acc_region_metas,
    uchar                     is_deprecated,
-   int                       direct_mapping,
-   int                       syscall_parameter_address_restrictions,
-   int                       virtual_address_space_adjustments,
    int                       dump_syscall_to_pb,
    ulong const               reg[ FD_VM_REG_CNT ] ) {
 
@@ -631,27 +627,22 @@ fd_vm_init(
   vm->entry_pc                               = entry_pc;
   vm->calldests                              = calldests;
   vm->sbpf_version                           = sbpf_version;
-  vm->syscalls                               = syscalls;
+  vm->syscall_set                            = 0U;
+  if( instr_ctx ) {
+    vm->syscall_set = instr_ctx->bank ? fd_vm_syscall_set( instr_ctx->bank->f.slot, &instr_ctx->bank->f.features, 0 )
+                                      : FD_SBPF_SYSCALL_ALL;
+    if( !fd_sbpf_static_syscalls_enabled( sbpf_version ) ) {
+      vm->syscall_set &= ~FD_SBPF_SYSCALL_MULTI3;
+    }
+  }
   vm->trace                                  = trace;
   vm->sha                                    = sha;
   vm->input_mem_regions                      = mem_regions;
   vm->input_mem_regions_cnt                  = mem_regions_cnt;
   vm->acc_region_metas                       = acc_region_metas;
   vm->is_deprecated                          = is_deprecated;
-  vm->direct_mapping                         = direct_mapping;
-  vm->syscall_parameter_address_restrictions = syscall_parameter_address_restrictions;
-  vm->virtual_address_space_adjustments      = virtual_address_space_adjustments;
   /* https://github.com/anza-xyz/agave/blob/v4.0.0-beta.3/program-runtime/src/vm.rs#L99-L103 */
-  if( FD_UNLIKELY( FD_VM_SBPF_STACK_FRAME_GAPS( sbpf_version ) && !virtual_address_space_adjustments ) ) {
-    vm->stack_frame_sz                       = FD_VM_STACK_FRAME_SZ;
-    vm->stack_push_frame_count               = 2UL;
-  } else if ( FD_VM_SBPF_MANUAL_STACK_FRAME_BUMP( sbpf_version ) ) {
-    vm->stack_frame_sz                       = 0UL;
-    vm->stack_push_frame_count               = 0UL;
-  } else {
-    vm->stack_frame_sz                       = FD_VM_STACK_FRAME_SZ;
-    vm->stack_push_frame_count               = 1UL;
-  }
+  vm->stack_frame_sz                         = FD_VM_SBPF_MANUAL_STACK_FRAME_BUMP( sbpf_version ) ? 0UL : FD_VM_STACK_FRAME_SZ;
 
   vm->segv_vaddr                             = ULONG_MAX;
   vm->segv_access_len                        = 0UL;
@@ -683,4 +674,64 @@ fd_vm_init(
   /* Do NOT reset logs */
 
   return vm;
+}
+
+ulong
+fd_vm_mem_haddr_slow( fd_vm_t *     vm,
+                      ulong         vaddr,
+                      ulong         sz,
+                      ulong const * vm_region_haddr,
+                      uint  const * vm_region_sz,
+                      uchar         write,
+                      ulong         sentinel ) {
+  ulong region = FD_VADDR_TO_REGION( vaddr );
+  ulong offset = vaddr & FD_VM_OFFSET_MASK;
+
+  if( FD_LIKELY( region==FD_VM_INPUT_REGION ) ) {
+    return fd_vm_find_input_mem_region( vm, offset, sz, write, sentinel );
+  }
+
+  ulong region_sz = (ulong)vm_region_sz[ region ];
+  ulong sz_max    = region_sz - fd_ulong_min( offset, region_sz );
+
+  if( FD_LIKELY( sz>sz_max && (region==FD_VM_STACK_REGION || region==FD_VM_HEAP_REGION) ) ) {
+    /* {stack,heap} are lazily initialized.  faults here mean that we
+       need to do some zero initialization work. */
+    ulong need = fd_ulong_sat_add( offset, sz );
+    ulong cap  = fd_ulong_if( region==FD_VM_STACK_REGION, FD_VM_STACK_MAX, vm->heap_max );
+    if( FD_LIKELY( need<=cap ) ) {
+      if( region==FD_VM_STACK_REGION ) fd_vm_stack_grow( vm, need );
+      else                             fd_vm_heap_grow ( vm, need );
+      region_sz = (ulong)vm_region_sz[ region ]; /* republished by grow */
+      sz_max    = region_sz - fd_ulong_min( offset, region_sz );
+    }
+  }
+
+  return fd_ulong_if( sz<=sz_max, vm_region_haddr[ region ] + offset, sentinel );
+}
+
+ulong
+fd_vm_mem_haddr_ld_slow( fd_vm_t * vm,
+                         ulong     vaddr,
+                         ulong     sz ) {
+  ulong haddr = fd_vm_mem_haddr_slow( vm, vaddr, sz, vm->region_haddr, vm->region_ld_sz, 0, 0UL );
+  if( FD_UNLIKELY( !haddr ) ) {
+    vm->segv_vaddr       = vaddr;
+    vm->segv_access_type = FD_VM_ACCESS_TYPE_LD;
+    vm->segv_access_len  = sz;
+  }
+  return haddr;
+}
+
+ulong
+fd_vm_mem_haddr_st_slow( fd_vm_t * vm,
+                         ulong     vaddr,
+                         ulong     sz ) {
+  ulong haddr = fd_vm_mem_haddr_slow( vm, vaddr, sz, vm->region_haddr, vm->region_st_sz, 1, 0UL );
+  if( FD_UNLIKELY( !haddr ) ) {
+    vm->segv_vaddr       = vaddr;
+    vm->segv_access_type = FD_VM_ACCESS_TYPE_ST;
+    vm->segv_access_len  = sz;
+  }
+  return haddr;
 }

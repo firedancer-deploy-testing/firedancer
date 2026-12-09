@@ -374,8 +374,13 @@ fd_executor_check_status_cache( fd_txncache_t *     status_cache,
 
 /* https://github.com/anza-xyz/agave/blob/v2.0.9/runtime/src/bank.rs#L3239-L3251 */
 static inline ulong
-get_transaction_account_lock_limit( void ) {
-  return 64UL;
+get_transaction_account_lock_limit( fd_bank_t *      bank,
+                                    fd_txn_t const * txn ) {
+  if( txn->transaction_version==FD_TXN_V1 &&
+      FD_FEATURE_ACTIVE_BANK( bank, increase_tx_v1_account_lock_limit_96 ) ) {
+    return MAX_TX_ACCOUNT_LOCKS;
+  }
+  return MAX_TX_ACCOUNT_LOCKS_V0;
 }
 
 /* https://github.com/anza-xyz/agave/blob/v2.3.1/runtime/src/bank/check_transactions.rs#L61-L75 */
@@ -755,10 +760,12 @@ fd_executor_load_transaction_accounts( fd_bank_t *         bank,
 
 /* https://github.com/anza-xyz/agave/blob/838c1952595809a31520ff1603a13f2c9123aa51/accounts-db/src/account_locks.rs#L118 */
 int
-fd_executor_validate_account_locks( fd_txn_out_t const * txn_out ) {
+fd_executor_validate_account_locks( fd_bank_t *          bank,
+                                    fd_txn_in_t const *  txn_in,
+                                    fd_txn_out_t const * txn_out ) {
   /* Ensure the number of account keys does not exceed the transaction lock limit
      https://github.com/anza-xyz/agave/blob/v2.2.17/accounts-db/src/account_locks.rs#L121 */
-  ulong tx_account_lock_limit = get_transaction_account_lock_limit();
+  ulong tx_account_lock_limit = get_transaction_account_lock_limit( bank, TXN( txn_in->txn ) );
   if( FD_UNLIKELY( txn_out->accounts.cnt>tx_account_lock_limit ) ) {
     return FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS;
   }
@@ -910,7 +917,9 @@ static inline int
 fd_txn_ctx_push( fd_runtime_t *      runtime,
                  fd_txn_in_t const * txn_in,
                  fd_txn_out_t *      txn_out,
-                 fd_instr_info_t *   instr ) {
+                 fd_instr_info_t *   instr,
+                 int                 detect_overflow_early,
+                 ulong               stack_depth_max ) {
   /* Earlier checks in the permalink are redundant since Agave maintains instr stack and trace accounts separately
      https://github.com/anza-xyz/agave/blob/v2.0.0/sdk/src/transaction_context.rs#L327-L328 */
   ulong starting_lamports_h = 0UL;
@@ -957,12 +966,17 @@ fd_txn_ctx_push( fd_runtime_t *      runtime,
      allocates out of the trace array, they are also responsible for
      incrementing the trace length variable.
      https://github.com/anza-xyz/agave/blob/v2.0.0/sdk/src/transaction_context.rs#L347-L351 */
-  if( FD_UNLIKELY( runtime->instr.trace_length>FD_MAX_INSTRUCTION_TRACE_LENGTH ) ) {
+  ulong trace_length = runtime->instr.trace_length;
+  if( detect_overflow_early ) {
+    /* https://github.com/anza-xyz/agave/blob/v5.0.0-alpha.1/transaction-context/src/transaction.rs#L570-L585 */
+    trace_length += (ulong)TXN( txn_in->txn )->instr_cnt - (ulong)runtime->instr.current_idx - 1UL;
+  }
+  if( FD_UNLIKELY( trace_length>FD_MAX_INSTRUCTION_TRACE_LENGTH ) ) {
     return FD_EXECUTOR_INSTR_ERR_MAX_INSN_TRACE_LENS_EXCEEDED;
   }
 
   /* https://github.com/anza-xyz/agave/blob/v2.0.0/sdk/src/transaction_context.rs#L352-L356 */
-  if( FD_UNLIKELY( runtime->instr.stack_sz>=FD_MAX_INSTRUCTION_STACK_DEPTH ) ) {
+  if( FD_UNLIKELY( runtime->instr.stack_sz>=stack_depth_max ) ) {
     return FD_EXECUTOR_INSTR_ERR_CALL_DEPTH;
   }
   runtime->instr.stack_sz++;
@@ -993,17 +1007,10 @@ fd_txn_ctx_push( fd_runtime_t *      runtime,
    https://github.com/anza-xyz/agave/blob/v2.0.0/program-runtime/src/invoke_context.rs#L246-L290 */
 int
 fd_instr_stack_push( fd_runtime_t *      runtime,
+                     fd_bank_t const *   bank,
                      fd_txn_in_t const * txn_in,
                      fd_txn_out_t *      txn_out,
                      fd_instr_info_t *   instr ) {
-  /* Agave keeps a vector of vectors called program_indices that stores the program_id index for each instruction within the transaction.
-     https://github.com/anza-xyz/agave/blob/v2.1.7/svm/src/account_loader.rs#L347-L402
-     If and only if the program_id is the native loader, then the vector for respective specific instruction (account_indices) is empty.
-     https://github.com/anza-xyz/agave/blob/v2.1.7/svm/src/account_loader.rs#L350-L358
-     While trying to push a new instruction onto the instruction stack, if the vector for the respective instruction is empty, Agave throws UnsupportedProgramId
-     https://github.com/anza-xyz/agave/blob/v2.1.7/program-runtime/src/invoke_context.rs#L253-L255
-     The only way for the vector to be empty is if the program_id is the native loader, so we can a program_id check here
-     */
 
   /* https://github.com/anza-xyz/agave/blob/v2.2.0/program-runtime/src/invoke_context.rs#L250-L252 */
   fd_pubkey_t const * program_id_pubkey = NULL;
@@ -1039,14 +1046,14 @@ fd_instr_stack_push( fd_runtime_t *      runtime,
   }
   /* Push the instruction onto the stack
      https://github.com/anza-xyz/agave/blob/v2.0.0/program-runtime/src/invoke_context.rs#L289 */
-  return fd_txn_ctx_push( runtime, txn_in, txn_out, instr );
+  int   detect_overflow_early = FD_FEATURE_ACTIVE_BANK( bank, early_instruction_trace_overflow_detection );
+  ulong stack_depth_max       = FD_FEATURE_ACTIVE_BANK( bank, raise_cpi_nesting_limit_to_8 ) ?
+                                FD_MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268 : FD_MAX_INSTRUCTION_STACK_DEPTH;
+  return fd_txn_ctx_push( runtime, txn_in, txn_out, instr, detect_overflow_early, stack_depth_max );
 }
 
-/* Pops an instruction from the instruction stack. Agave's implementation performs instruction balancing checks every time pop is called,
-   but error codes returned from `pop` are only used if the program's execution was successful. Therefore, we can optimize our code by only
-   checking for unbalanced instructions if the program execution was successful within fd_execute_instr.
-
-   https://github.com/anza-xyz/agave/blob/v2.0.0/program-runtime/src/invoke_context.rs#L293-L298 */
+/* Pops an instruction and checks instruction balance.  The caller only
+   reports a pop error if execution succeeded. */
 int
 fd_instr_stack_pop( fd_runtime_t *          runtime,
                     fd_txn_out_t *          txn_out,
@@ -1113,7 +1120,7 @@ fd_execute_instr( fd_runtime_t *      runtime,
   else                                         runtime->metrics.instr_cum++;
 
   fd_sysvar_cache_t const * sysvar_cache = runtime->sysvar_cache;
-  int instr_exec_result = fd_instr_stack_push( runtime, txn_in, txn_out, instr );
+  int instr_exec_result = fd_instr_stack_push( runtime, bank, txn_in, txn_out, instr );
   if( FD_UNLIKELY( instr_exec_result ) ) {
     FD_TXN_PREPARE_ERR_OVERWRITE( txn_out );
     FD_TXN_ERR_FOR_LOG_INSTR( txn_out, instr_exec_result, txn_out->err.exec_err_idx );
@@ -1338,7 +1345,7 @@ fd_executor_setup_accounts_for_txn( fd_runtime_t *      runtime,
 
   /* Validate account locks before acquiring; the accdb acquire
      hard-asserts the lock count is within bounds. */
-  err = fd_executor_validate_account_locks( txn_out );
+  err = fd_executor_validate_account_locks( bank, txn_in, txn_out );
   if( FD_UNLIKELY( err!=FD_RUNTIME_EXECUTE_SUCCESS ) ) return err;
 
   /* If the transaction will fail, only acquire the fee payer and the

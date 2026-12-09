@@ -1,4 +1,5 @@
 #include "fd_auto_net.h"
+#include "../platform/fd_config_extract.h"
 #include "../platform/fd_sys_util.h"
 #include "commands/configure/fd_ethtool_ioctl.h"
 #include "../../disco/net/fd_linux_bond.h"
@@ -61,7 +62,8 @@ struct fd_auto_feat {
   fd_auto_driver_rq_t  supported_drivers[ NET_DRIVER_CNT_MAX ];
 
   /* is_feat_auto() checks if feature is auto and sets the default */
-  int  (*is_feat_auto)( fd_config_t          * config );
+  int  (*is_feat_auto)( fd_config_t          * config,
+                        fd_auto_info_t const * info   );
   int  (*check       )( fd_config_t    const * config,
                         fd_auto_info_t const * info   );
   void (*apply       )( fd_config_t          * config );
@@ -125,7 +127,8 @@ xdp_apply( fd_config_t * config ) {
 }
 
 static int
-is_xdp_listen_gre_auto( fd_config_t * config ) {
+is_xdp_listen_gre_auto( fd_config_t *          config,
+                        fd_auto_info_t const * info FD_PARAM_UNUSED ) {
   if( 2!=config->net.xdp.listen_gre ) return 0;
   /* Set to default */
   config->net.xdp.listen_gre = 0;
@@ -144,7 +147,8 @@ xdp_listen_gre_apply( fd_config_t * config ) {
 }
 
 static int
-is_xdp_rss_queue_mode_auto( fd_config_t * config ) {
+is_xdp_rss_queue_mode_auto( fd_config_t *          config,
+                            fd_auto_info_t const * info FD_PARAM_UNUSED ) {
   if( strcmp( config->net.xdp.rss_queue_mode, "auto" ) ) return 0;
   /* Set to default */
   fd_memcpy( config->net.xdp.rss_queue_mode, "simple", 7 );
@@ -170,7 +174,8 @@ xdp_rss_queue_mode_apply( fd_config_t * config ) {
 }
 
 static int
-is_xdp_native_bond_auto( fd_config_t * config ) {
+is_xdp_native_bond_auto( fd_config_t *          config,
+                         fd_auto_info_t const * info FD_PARAM_UNUSED ) {
   if( 2!=config->net.xdp.native_bond ) return 0;
   /* Set to default */
   config->net.xdp.native_bond = 0;
@@ -197,7 +202,8 @@ xdp_native_bond_apply( fd_config_t * config ) {
 }
 
 static int
-is_xdp_mode_auto( fd_config_t * config ) {
+is_xdp_mode_auto( fd_config_t *          config,
+                  fd_auto_info_t const * info FD_PARAM_UNUSED ) {
   if( strcmp( config->net.xdp.xdp_mode, "auto" ) ) return 0;
   /* Set to default */
   fd_memcpy( config->net.xdp.xdp_mode, "skb", 4 );
@@ -218,7 +224,8 @@ xdp_drv_apply( fd_config_t * config ) {
 }
 
 static int
-is_xdp_prefbusy_auto( fd_config_t * config ) {
+is_xdp_prefbusy_auto( fd_config_t *          config,
+                      fd_auto_info_t const * info FD_PARAM_UNUSED ) {
   if( strcmp( config->net.xdp.poll_mode, "auto" ) ) return 0;
   /* Set to default */
   fd_memcpy( config->net.xdp.poll_mode, "softirq", 8 );
@@ -238,10 +245,26 @@ xdp_prefbusy_apply( fd_config_t * config ) {
 }
 
 static int
-is_xdp_zc_auto( fd_config_t * config ) {
-  if( 2!=config->net.xdp.xdp_zero_copy ) return 0;
+is_xdp_zc_auto( fd_config_t *          config,
+                fd_auto_info_t const * info ) {
+  if( 0==strcmp( config->net.provider, "xdp" ) &&
+      ( 0==strcmp( info->driver, "i40e" ) ||
+        0==strcmp( info->driver, "ice" ) ||
+        0==strcmp( info->driver, "bnxt_en" ) ) ) {
+    if( FD_BOOLAF_TRUE==config->net.xdp.xdp_zero_copy ) {
+      FD_LOG_ERR(( "net.xdp.xdp_zero_copy=\"true\" is blocked for driver %s due to driver support issues or kernel panic risk. "
+                   "Set net.xdp.xdp_zero_copy = \"auto\", or \"force\" to override this error (recommended against).",
+                   info->driver ));
+    } else if( FD_BOOLAF_FORCE==config->net.xdp.xdp_zero_copy ) {
+      FD_LOG_WARNING(( "net.xdp.xdp_zero_copy=\"force\" is not recommended for driver %s due to driver support issues or kernel panic risk. "
+                       "Continuing anyway due to forced enablement.",
+                       info->driver ));
+    }
+  }
+
+  if( FD_BOOLAF_AUTO!=config->net.xdp.xdp_zero_copy ) return 0;
   /* Set to default */
-  config->net.xdp.xdp_zero_copy = 0;
+  config->net.xdp.xdp_zero_copy = FD_BOOLAF_FALSE;
   return 1;
 }
 
@@ -254,7 +277,7 @@ xdp_zc_check( fd_config_t    const * config,
 
 static void
 xdp_zc_apply( fd_config_t * config ) {
-  config->net.xdp.xdp_zero_copy = 1;
+  config->net.xdp.xdp_zero_copy = FD_BOOLAF_TRUE;
 }
 
 /* mlx5 tile checks/apply */
@@ -480,10 +503,11 @@ scrape_networking( fd_auto_info_t * info,
 }
 
 static int
-scrape_iavf_pfs( char const * if_name ) {
+scrape_iavf_pfs( fd_config_t const * config ) {
   char members[ FD_IAVF_MEMBER_MAX ][ IF_NAMESIZE ];
   ulong member_cnt;
-  if( FD_UNLIKELY( -1==fd_iavf_member_interfaces( if_name, members, &member_cnt ) ) ) return 0;
+  if( FD_UNLIKELY( -1==fd_iavf_member_interfaces( config->net.interface, members, &member_cnt ) ) ) return 0;
+  uint vf_index = config->net.iavf.vf_index;
 
   /* Each PF needs ARI, an IOMMU, PCIe resources for VFs and ntuple filtering */
   for( ulong i=0UL; i<member_cnt; i++ ) {
@@ -491,13 +515,13 @@ scrape_iavf_pfs( char const * if_name ) {
     if( FD_UNLIKELY( -1==fd_iavf_iommu_check( members[i], NULL ) ) ) return 0;
     if( FD_UNLIKELY( -1==fd_iavf_ari_check( members[i] ) ) ) return 0;
     if( FD_UNLIKELY( -1==fd_iavf_numvfs_get( members[i], &numvfs ) ) ) return 0;
+    if( vf_index>=numvfs && (numvfs || vf_index) ) return 0;
     if( FD_UNLIKELY( 0==numvfs && -1==fd_iavf_sriov_resources_check( members[i] ) ) ) return 0;
     if( 0!=numvfs ) {
       char vf_pci[ FD_IAVF_PCI_ADDR_SZ ];
       fd_iavf_pci_info_t pci;
-      if( FD_UNLIKELY( -1==fd_iavf_get_last_vf( members[i], NULL, vf_pci, 1 ) ) ) return 0;
+      if( FD_UNLIKELY( -1==fd_iavf_get_vf( members[i], vf_index, vf_pci, 1 ) ) ) return 0;
       if( FD_UNLIKELY( -1==fd_iavf_pci_probe( &pci, vf_pci ) ) ) return 0;
-      if( 0!=strcmp( pci.driver, "vfio-pci" ) ) return 0;
     }
 
     fd_ethtool_ioctl_t ioc;
@@ -528,7 +552,7 @@ fd_auto_scrape_info( fd_config_t const * config ) {
   }
 
   if( 0==strcmp( config->net.provider, "auto" ) ) {
-    info.iavf_pf_checks_passed = scrape_iavf_pfs( config->net.interface );
+    info.iavf_pf_checks_passed = scrape_iavf_pfs( config );
     if( info.iavf_pf_checks_passed ) {
       if( fd_iavf_vfio_avail() ) {
         info.has_vfio = 0==fd_iavf_vfio_api_check( NULL );
@@ -576,7 +600,7 @@ fd_auto_net_apply( fd_config_t          * config,
 
       /* Checks feature is set to "auto", if so replaces "auto" with
          default and goes onto the next checks */
-      if( !feat->is_feat_auto( config ) ) continue;
+      if( !feat->is_feat_auto( config, info ) ) continue;
 
       if( !is_chosen_provider ) continue;
 

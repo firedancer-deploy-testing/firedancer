@@ -27,6 +27,7 @@
 #include "../../disco/stem/fd_stem.h"
 #include "../../flamenco/accdb/fd_accdb.h"
 #include "../../disco/events/generated/fd_event_gen.h"
+#include "../genesis/fd_genesi_tile.h"
 
 #include <linux/futex.h>
 #include "generated/fd_snapin_tile_seccomp.h"
@@ -41,11 +42,19 @@
 #define FD_SNAPIN_WRITE_ACCOUNT_MAX (FD_SNAPIN_WRITE_BUF_SZ/sizeof(fd_accdb_disk_meta_t))
 /* Accounts are written with O_DIRECT so that snapin tiles do not
    serialize on the inode lock taken by buffered writes.  Each flush is
-   padded to FD_SNAPIN_DIRECT_ALIGN with a dead record header.  The
-   buffer fills only to FD_SNAPIN_WRITE_BUF_MAX so the header always
-   fits. */
+   padded to FD_SNAPIN_DIRECT_ALIGN with a dead record header.  A
+   record is never appended past FD_SNAPIN_WRITE_BUF_MAX, so the header
+   always fits.  In practice the FD_SNAPIN_WRITE_FLUSH_SZ threshold
+   flushes long before that: the buffer holds at most
+   FD_SNAPIN_WRITE_FLUSH_SZ-1 bytes plus one maximum size account. */
 #define FD_SNAPIN_DIRECT_ALIGN      (4096UL)
 #define FD_SNAPIN_WRITE_BUF_MAX     (FD_SNAPIN_WRITE_BUF_SZ-sizeof(fd_accdb_disk_meta_t))
+
+/* Flush before appending once the buffer holds this much, so the
+   pubkeys indexed after the pwrite are still in cache (16 MiB per tile
+   overflows L3).  A batch can still grow to this plus one account of
+   up to FD_RUNTIME_ACC_SZ_MAX. */
+#define FD_SNAPIN_WRITE_FLUSH_SZ    (2UL<<20)
 
 FD_STATIC_ASSERT( FD_SNAPIN_WRITE_BUF_SZ%FD_SNAPIN_DIRECT_ALIGN==0UL, write_buf_align );
 
@@ -57,6 +66,7 @@ FD_STATIC_ASSERT( FD_SNAPSHOT_STATE_ERROR==FD_METRICS_ENUM_SNAPSHOT_STREAM_STATE
 FD_STATIC_ASSERT( FD_SNAPSHOT_STATE_SHUTDOWN==FD_METRICS_ENUM_SNAPSHOT_STREAM_STATE_V_SHUTDOWN_IDX, metrics_state );
 FD_STATIC_ASSERT( FD_SNAPSHOT_DATA_MTU<FD_SNAPIN_WRITE_BUF_MAX, write_buf );
 FD_STATIC_ASSERT( sizeof(fd_accdb_disk_meta_t)+FD_RUNTIME_ACC_SZ_MAX<=FD_SNAPIN_WRITE_BUF_MAX, max_account );
+FD_STATIC_ASSERT( FD_SNAPIN_WRITE_FLUSH_SZ-1UL+sizeof(fd_accdb_disk_meta_t)+FD_RUNTIME_ACC_SZ_MAX<=FD_SNAPIN_WRITE_BUF_MAX, flush_max_account );
 
 /* The snapin tiles are state machines that parse and load a full and
    optionally an incremental snapshot.  They are responsible for loading
@@ -207,6 +217,7 @@ struct fd_snapin_lead {
     int manifest_done;
     int status_cache_done;
     int manifest_processed;
+    int manifest_pending;
   } flags;
 
   ulong advertised_slot;
@@ -216,6 +227,8 @@ struct fd_snapin_lead {
   fd_epoch_schedule_t epoch_schedule;
 
   ulong full_genesis_creation_time_seconds;
+  int   has_genesis;
+  ulong genesis_creation_time_seconds; /* from the local genesis */
   uchar advertised_hash[ FD_HASH_FOOTPRINT ];
 
   ulong manifest_capitalization; /* capitalization according to the current snapshot manifest */
@@ -295,6 +308,7 @@ struct fd_snapin_tile {
 
   ulong tile_idx;           /* tile kind ID */
   ulong lane_cnt;
+  ulong genesis_in_idx;     /* ULONG_MAX if none, else lane_cnt */
   ulong expected_frame;
   ulong pending_control;    /* control message expected from snapdc tiles */
   uchar control_seen[ FD_TOPO_MAX_TILE_IN_LINKS ];
@@ -324,6 +338,9 @@ struct fd_snapin_tile {
     ulong total_accounts_processed;
     ulong total_account_batches_processed;
     ulong disk_bytes_written;
+
+    ulong      flush_ticks[ FD_METRICS_ENUM_SNAPIN_FLUSH_REGIME_CNT ];
+    fd_histf_t disk_write_duration[1];
   } metrics;
 
   struct {
@@ -425,15 +442,17 @@ static void
 metrics_write( fd_snapin_tile_t * ctx ) {
   fd_accdb_flush_metrics( ctx->accdb );
 
-  FD_MGAUGE_SET( SNAPIN, STREAM_STATE,                     (ulong)ctx->state                    );
-  FD_MGAUGE_SET( SNAPIN, PARSE_PROGRESS_BYTES_FULL,        ctx->metrics.full_bytes_read         );
-  FD_MGAUGE_SET( SNAPIN, PARSE_PROGRESS_BYTES_INCREMENTAL, ctx->metrics.incremental_bytes_read  );
-  FD_MCNT_SET  ( SNAPIN, DISK_WRITTEN_BYTES,               ctx->metrics.disk_bytes_written      );
-  FD_MGAUGE_SET( SNAPIN, ACCOUNT_PROGRESS_NEW,             ctx->metrics.accounts_loaded         );
-  FD_MGAUGE_SET( SNAPIN, ACCOUNT_PROGRESS_REPLACED,        ctx->metrics.accounts_replaced       );
-  FD_MGAUGE_SET( SNAPIN, ACCOUNT_PROGRESS_IGNORED,         ctx->metrics.accounts_ignored        );
-  FD_MCNT_SET  ( SNAPIN, ACCOUNT_PROCESSED,       ctx->metrics.total_accounts_processed        );
-  FD_MCNT_SET  ( SNAPIN, ACCOUNT_BATCH_PROCESSED, ctx->metrics.total_account_batches_processed );
+  FD_MGAUGE_SET    ( SNAPIN, STREAM_STATE,                     (ulong)ctx->state                            );
+  FD_MGAUGE_SET    ( SNAPIN, PARSE_PROGRESS_BYTES_FULL,        ctx->metrics.full_bytes_read                 );
+  FD_MGAUGE_SET    ( SNAPIN, PARSE_PROGRESS_BYTES_INCREMENTAL, ctx->metrics.incremental_bytes_read          );
+  FD_MCNT_SET      ( SNAPIN, DISK_WRITTEN_BYTES,               ctx->metrics.disk_bytes_written              );
+  FD_MGAUGE_SET    ( SNAPIN, ACCOUNT_PROGRESS_NEW,             ctx->metrics.accounts_loaded                 );
+  FD_MGAUGE_SET    ( SNAPIN, ACCOUNT_PROGRESS_REPLACED,        ctx->metrics.accounts_replaced               );
+  FD_MGAUGE_SET    ( SNAPIN, ACCOUNT_PROGRESS_IGNORED,         ctx->metrics.accounts_ignored                );
+  FD_MCNT_SET      ( SNAPIN, ACCOUNT_PROCESSED,                ctx->metrics.total_accounts_processed        );
+  FD_MCNT_SET      ( SNAPIN, ACCOUNT_BATCH_PROCESSED,          ctx->metrics.total_account_batches_processed );
+  FD_MCNT_ENUM_COPY( SNAPIN, FLUSH_REGIME_DURATION_NANOS,      ctx->metrics.flush_ticks                     );
+  FD_MHIST_COPY    ( SNAPIN, DISK_WRITE_DURATION_NANOS,        ctx->metrics.disk_write_duration             );
 }
 
 /* verify_slot_deltas_with_slot_history verifies the 'SlotHistory'
@@ -598,7 +617,7 @@ verify_epoch_rewards( fd_snapin_tile_t const *  ctx,
                      rewards->distribution_starting_block_height, rewards->num_partitions ));
     return -1;
   }
-  /* read_stake_history in fd_rewards.c aborts without it */
+  /* recalculate_partitioned_rewards in fd_rewards.c aborts without it */
   if( FD_UNLIKELY( !fd_sysvar_cache_stake_history_is_valid( cache ) ) ) {
     FD_LOG_WARNING(( "EpochRewards sysvar is active but the StakeHistory sysvar account is not present" ));
     return -1;
@@ -1014,10 +1033,10 @@ populate_txncache( fd_snapin_tile_t *                     ctx,
       (b) The blockhash of the bank it referenced.
 
     (b) is trivial to retrieve, as it's in the actual slot_deltas entry
-    in the manifest served by Agave.  But (a) is mildly annoying.  Agave
+    in snapshots/status_cache.  But (a) is mildly annoying.  Agave
     serves slot_deltas based on slot, so we need an additional mapping
     from slot to position in our banks chain.  It turns out we have to
-    go to yet another structure in the manifest to retrieve this, the
+    go to the manifest to retrieve this from the
     ancestors array.  This is just an array of slot values,  so we need
     to sort it, and line it up against our banks chain like so (shown
     for the usual gapless case),
@@ -1195,6 +1214,34 @@ populate_txncache( fd_snapin_tile_t *                     ctx,
   return 0;
 }
 
+/* verify_genesis rejects a snapshot from another cluster so snapct
+   retries with a different peer, rather than replay aborting. */
+
+static int
+verify_genesis( fd_snapin_tile_t const * ctx,
+                ulong                    creation_time_seconds ) {
+  if( FD_LIKELY( !ctx->lead.has_genesis || creation_time_seconds==ctx->lead.genesis_creation_time_seconds ) ) return 0;
+  FD_LOG_WARNING(( "snapshot is for a different cluster: snapshot genesis time %lu does not match local genesis time %lu",
+                   creation_time_seconds, ctx->lead.genesis_creation_time_seconds ));
+  return -1;
+}
+
+static void
+publish_manifest( fd_snapin_tile_t *  ctx,
+                  fd_stem_context_t * stem ) {
+  fd_snapshot_manifest_t const * manifest = fd_chunk_to_laddr_const( ctx->lead.manifest_out.mem, ctx->lead.manifest_out.chunk );
+  if( FD_UNLIKELY( verify_genesis( ctx, manifest->creation_time_seconds ) ) ) {
+    transition_malformed( ctx, stem );
+    return;
+  }
+
+  ulong sig = ctx->full ? fd_ssmsg_sig( FD_SSMSG_MANIFEST_FULL ) :
+                          fd_ssmsg_sig( FD_SSMSG_MANIFEST_INCREMENTAL );
+  /* sizeof(fd_snapshot_manifest_t) exceeds USHORT_MAX, so sz is 0 */
+  fd_stem_publish( stem, ctx->lead.manifest_out.idx, sig, ctx->lead.manifest_out.chunk, 0UL, 0UL, 0UL, 0UL );
+  ctx->lead.manifest_out.chunk = fd_dcache_compact_next( ctx->lead.manifest_out.chunk, sizeof(fd_snapshot_manifest_t), ctx->lead.manifest_out.chunk0, ctx->lead.manifest_out.wmark );
+}
+
 static void
 process_manifest( fd_snapin_tile_t *  ctx,
                   fd_stem_context_t * stem ) {
@@ -1205,6 +1252,11 @@ process_manifest( fd_snapin_tile_t *  ctx,
        https://github.com/anza-xyz/agave/blob/v3.1.8/runtime/src/snapshot_bank_utils.rs#L472 */
     FD_LOG_WARNING(( "snapshot manifest bank slot %lu does not match advertised slot %lu from snapshot peer",
                      manifest->slot, ctx->lead.advertised_slot ));
+    transition_malformed( ctx, stem );
+    return;
+  }
+
+  if( FD_UNLIKELY( verify_genesis( ctx, manifest->creation_time_seconds ) ) ) {
     transition_malformed( ctx, stem );
     return;
   }
@@ -1342,11 +1394,14 @@ process_manifest( fd_snapin_tile_t *  ctx,
   manifest->accdb_fork_id    = fd_ushort_if( ctx->full, ctx->lead.accdb_root_fork_id.val, ctx->lead.accdb_incr_fork_id.val );
   manifest->txncache_fork_id = ctx->lead.txncache_root_fork_id.val;
 
-  ulong sig = ctx->full ? fd_ssmsg_sig( FD_SSMSG_MANIFEST_FULL ) :
-                          fd_ssmsg_sig( FD_SSMSG_MANIFEST_INCREMENTAL );
-  /* sizeof(fd_snapshot_manifest_t) exceeds USHORT_MAX, so sz is 0 */
-  fd_stem_publish( stem, ctx->lead.manifest_out.idx, sig, ctx->lead.manifest_out.chunk, 0UL, 0UL, 0UL, 0UL );
-  ctx->lead.manifest_out.chunk = fd_dcache_compact_next( ctx->lead.manifest_out.chunk, sizeof(fd_snapshot_manifest_t), ctx->lead.manifest_out.chunk0, ctx->lead.manifest_out.wmark );
+  /* Defer publication until genesis arrives so replay never observes
+     a manifest from a foreign cluster. */
+  if( FD_UNLIKELY( ctx->genesis_in_idx!=ULONG_MAX && !ctx->lead.has_genesis ) ) {
+    ctx->lead.flags.manifest_pending = 1;
+    return;
+  }
+
+  publish_manifest( ctx, stem );
 }
 
 static void
@@ -1409,29 +1464,38 @@ writer_flush( fd_snapin_tile_t * ctx ) {
   fd_accdb_disk_meta_t * dummy_record = (fd_accdb_disk_meta_t *)( ctx->writer.buf+used );
   dummy_record->size = (uint)( padded-used-sizeof(fd_accdb_disk_meta_t) );
 
+  ulong * flush_ticks   = ctx->metrics.flush_ticks;
+  long    reserve_start = fd_tickcount();
+
   /* The offset is aligned because partition sizes are multiples of
      FD_SNAPIN_DIRECT_ALIGN (whole GiB), the snapin tiles are the only
      layer-0 writers during the load, and every reservation they make
      is a multiple of FD_SNAPIN_DIRECT_ALIGN. */
   ulong base_off = fd_accdb_snapshot_reserve_write( ctx->accdb, padded, padded-used );
   FD_TEST( fd_ulong_is_aligned( base_off, FD_SNAPIN_DIRECT_ALIGN ) );
+  long write_start = fd_tickcount();
+  flush_ticks[ FD_METRICS_ENUM_SNAPIN_FLUSH_REGIME_V_DISK_RESERVE_IDX ] += (ulong)(write_start-reserve_start);
   writer_pwrite( ctx, ctx->writer.buf, padded, base_off );
+  long insert_start = fd_tickcount();
+  flush_ticks[ FD_METRICS_ENUM_SNAPIN_FLUSH_REGIME_V_DISK_WRITE_IDX ] += (ulong)(insert_start-write_start);
+  fd_histf_sample( ctx->metrics.disk_write_duration, (ulong)(insert_start-write_start) );
 
   fd_accdb_fork_id_t          fork_id    = { .val = ctx->full ? USHORT_MAX : (ushort)ctx->incr_fork };
   ushort                      stake_fork = FD_VOLATILE_CONST( ctx->shmem->stake_fork );
   fd_snapin_account_batch_t * batch      = &ctx->writer.batch;
   ulong                       tile_idx   = ctx->tile_idx;
 
-  uchar const * pubkeys[ FD_SSPARSE_ACC_BATCH_MAX ];
-  ulong slots          [ FD_SSPARSE_ACC_BATCH_MAX ];
-  ulong data_lens      [ FD_SSPARSE_ACC_BATCH_MAX ];
-  ulong file_offsets   [ FD_SSPARSE_ACC_BATCH_MAX ];
-  uchar results        [ FD_SSPARSE_ACC_BATCH_MAX ];
-  ulong buf_off = 0UL;
+  uchar const * pubkeys[ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
+  ulong slots          [ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
+  ulong data_lens      [ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
+  ulong file_offsets   [ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
+  uchar results        [ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
+  ulong buf_off     = 0UL;
+  long  stake_ticks = 0L;
 
-  /* Flush accounts in batches of 8 */
-  for( ulong batch_off=0UL; batch_off<batch->cnt; batch_off+=FD_SSPARSE_ACC_BATCH_MAX ) {
-    ulong cnt = fd_ulong_min( FD_SSPARSE_ACC_BATCH_MAX, batch->cnt-batch_off );
+  /* Flush accounts in batches of FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX */
+  for( ulong batch_off=0UL; batch_off<batch->cnt; batch_off+=FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ) {
+    ulong cnt = fd_ulong_min( FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX, batch->cnt-batch_off );
     ulong input_lamports_hi = 0UL;
     ulong input_lamports    = 0UL;
 
@@ -1453,6 +1517,9 @@ writer_flush( fd_snapin_tile_t * ctx ) {
                                                     data_lens, batch->executables+batch_off,
                                                     file_offsets, &accounts_ignored, &accounts_replaced,
                                                     &accounts_loaded, &replaced_lamports, &ignored_lamports, results ) ) ) {
+      long flush_end = fd_tickcount();
+      flush_ticks[ FD_METRICS_ENUM_SNAPIN_FLUSH_REGIME_V_INDEX_INSERT_IDX     ] += (ulong)(flush_end-insert_start-stake_ticks);
+      flush_ticks[ FD_METRICS_ENUM_SNAPIN_FLUSH_REGIME_V_STAKE_DELEGATION_IDX ] += (ulong)stake_ticks;
       return 1;
     }
 
@@ -1470,14 +1537,18 @@ writer_flush( fd_snapin_tile_t * ctx ) {
       if( lamports && !memcmp( owner, fd_solana_stake_program_id.uc, 32UL ) ) {
         fd_stake_state_t const * stake_state = fd_stake_state_view( data, data_lens[ i ] );
         if( stake_state && stake_state->stake_type==FD_STAKE_STATE_STAKE ) {
+          stake_ticks -= fd_tickcount();
           snoop_stake_delegation( ctx, stake_fork, slots[ i ], pubkey, lamports, stake_state, data_lens[ i ] );
+          stake_ticks += fd_tickcount();
           continue;
         }
       }
 
       int replacing_full_entry = results[ i ]==FD_ACCDB_SNAPSHOT_WRITE_REPLACED_CROSS;
       if( FD_UNLIKELY( replacing_full_entry || results[ i ]==FD_ACCDB_SNAPSHOT_WRITE_REPLACED ) ) {
+        stake_ticks -= fd_tickcount();
         fd_stake_delegations_fork_remove( ctx->stake_delegations, stake_fork, slots[ i ], pubkey, replacing_full_entry );
+        stake_ticks += fd_tickcount();
       }
     }
 
@@ -1493,6 +1564,10 @@ writer_flush( fd_snapin_tile_t * ctx ) {
     fd_uwide_add( in_hi,  in_lo,  *in_hi,  *in_lo,  input_lamports_hi,     input_lamports,     0UL );
     fd_uwide_add( dup_hi, dup_lo, *dup_hi, *dup_lo, duplicate_lamports_hi, duplicate_lamports, 0UL );
   }
+
+  long flush_end = fd_tickcount();
+  flush_ticks[ FD_METRICS_ENUM_SNAPIN_FLUSH_REGIME_V_INDEX_INSERT_IDX     ] += (ulong)(flush_end-insert_start-stake_ticks);
+  flush_ticks[ FD_METRICS_ENUM_SNAPIN_FLUSH_REGIME_V_STAKE_DELEGATION_IDX ] += (ulong)stake_ticks;
 
   FD_TEST( buf_off==ctx->writer.buf_used );
   ctx->writer.buf_used  = 0UL;
@@ -1513,7 +1588,7 @@ writer_append_account( fd_snapin_tile_t * ctx,
   ulong account_sz = sizeof(fd_accdb_disk_meta_t)+data_len;
   FD_TEST( account_sz<=FD_SNAPIN_WRITE_BUF_MAX );
 
-  if( FD_UNLIKELY( account_sz>FD_SNAPIN_WRITE_BUF_MAX-ctx->writer.buf_used && writer_flush( ctx ) ) ) {
+  if( FD_UNLIKELY( ( account_sz>FD_SNAPIN_WRITE_BUF_MAX-ctx->writer.buf_used || ctx->writer.buf_used>=FD_SNAPIN_WRITE_FLUSH_SZ ) && writer_flush( ctx ) ) ) {
     return 1;
   }
 
@@ -2039,6 +2114,8 @@ handle_control_frag( fd_snapin_tile_t *  ctx,
       /* Tile 0 only. */
       if( FD_LIKELY( !is_lead( ctx ) ) ) break;
 
+      FD_TEST( !ctx->lead.flags.manifest_pending );
+
       /* FINI acks make shared data stable. */
       if( FD_UNLIKELY( verify_sysvars( ctx ) ) ) {
         FD_LOG_WARNING(( "sysvar verification failed for full snapshot" ));
@@ -2064,6 +2141,8 @@ handle_control_frag( fd_snapin_tile_t *  ctx,
       FD_TEST( ctx->state==FD_SNAPSHOT_STATE_FINISHING );
       ctx->state = FD_SNAPSHOT_STATE_IDLE;
       if( FD_LIKELY( !is_lead( ctx ) ) ) break;
+
+      FD_TEST( !ctx->lead.flags.manifest_pending );
 
       if( FD_UNLIKELY( verify_sysvars( ctx ) ) ) {
         if( ctx->full ) FD_LOG_WARNING(( "sysvar verification failed for full snapshot" ));
@@ -2133,6 +2212,7 @@ handle_control_frag( fd_snapin_tile_t *  ctx,
           ctx->lead.accdb_incr_fork_id = (fd_accdb_fork_id_t){ .val = USHORT_MAX };
         }
         ctx->lead.init_completed = 0;
+        ctx->lead.flags.manifest_pending = 0;
       }
 
       ctx->state = FD_SNAPSHOT_STATE_IDLE;
@@ -2173,11 +2253,18 @@ before_frag( fd_snapin_tile_t * ctx,
              ulong              in_idx,
              ulong              seq    FD_PARAM_UNUSED,
              ulong              sig ) {
+  if( FD_UNLIKELY( in_idx==ctx->genesis_in_idx ) ) return 0;
+
   /* If we're currently in ERROR state we should only process FAIL
      control frags */
   if( FD_UNLIKELY( ctx->state==FD_SNAPSHOT_STATE_ERROR ) ) {
     return sig!=FD_SNAPSHOT_MSG_CTRL_FAIL;
   }
+
+  /* Hold NEXT and DONE until genesis is known so a pending manifest
+     can be verified and published (or rejected) before advancing. */
+  if( FD_UNLIKELY( ( sig==FD_SNAPSHOT_MSG_CTRL_NEXT || sig==FD_SNAPSHOT_MSG_CTRL_DONE ) &&
+                   ctx->genesis_in_idx!=ULONG_MAX && !ctx->lead.has_genesis ) ) return -1;
 
   if( FD_UNLIKELY( sig==FD_SNAPSHOT_MSG_CTRL_ERROR ) ) {
     return 0;
@@ -2274,6 +2361,22 @@ returnable_frag( fd_snapin_tile_t *  ctx,
                  fd_stem_context_t * stem ) {
   FD_TEST( ctx->state!=FD_SNAPSHOT_STATE_SHUTDOWN );
 
+  if( FD_UNLIKELY( in_idx==ctx->genesis_in_idx ) ) {
+    /* genesi_out encodes the message length in sig (with sz==0). */
+    if( FD_UNLIKELY( chunk<ctx->in[ in_idx ].chunk0 || chunk>ctx->in[ in_idx ].wmark || sig<sizeof(fd_genesis_meta_t) || sig>ctx->in[ in_idx ].mtu ) )
+      FD_LOG_CRIT(( "chunk %lu %lu corrupt, not in range [%lu,%lu]", chunk, sig, ctx->in[ in_idx ].chunk0, ctx->in[ in_idx ].wmark ));
+    fd_genesis_meta_t const * meta = fd_chunk_to_laddr_const( ctx->in[ in_idx ].wksp, chunk );
+    ctx->lead.has_genesis                   = 1;
+    ctx->lead.genesis_creation_time_seconds = meta->creation_time_seconds;
+    if( FD_UNLIKELY( ctx->lead.flags.manifest_pending ) ) {
+      ctx->lead.flags.manifest_pending = 0;
+      if( FD_LIKELY( ctx->state==FD_SNAPSHOT_STATE_PROCESSING || ctx->state==FD_SNAPSHOT_STATE_FINISHING ) ) {
+        publish_manifest( ctx, stem );
+      }
+    }
+    return 0;
+  }
+
   if( FD_LIKELY( fd_snapdc_sig_type( sig )==FD_SNAPSHOT_MSG_DATA ) ) return handle_lane_data_frag( ctx, stem, in_idx, chunk, sz, ctl );
   else                                                               handle_control_barrier( ctx, stem, in_idx, sig, chunk, sz );
 
@@ -2356,9 +2459,13 @@ unprivileged_init( fd_topo_t const *      topo,
 
   ctx->full     = 1;
   ctx->state    = FD_SNAPSHOT_STATE_IDLE;
-  ctx->lane_cnt = tile->in_cnt;
+  ctx->genesis_in_idx = fd_topo_find_tile_in_link( topo, tile, "genesi_out", 0UL );
+  ctx->lane_cnt = tile->in_cnt - (ctx->genesis_in_idx!=ULONG_MAX);
+  if( FD_UNLIKELY( ctx->genesis_in_idx!=ULONG_MAX && ( !is_lead( ctx ) || ctx->genesis_in_idx!=ctx->lane_cnt ) ) )
+    FD_LOG_ERR(( "genesi_out must be the last input of " NAME ":0" ));
   clear_control_barrier( ctx );
   fd_memset( &ctx->metrics, 0, sizeof(ctx->metrics) );
+  fd_histf_join( fd_metrics_histf_new_ns( ctx->metrics.disk_write_duration, FD_MHIST_EDGES_NS( SNAPIN, DISK_WRITE_DURATION_NANOS ) ) );
 
   void * _accdb_shmem = fd_topo_obj_laddr( topo, tile->snapin.accdb_obj_id );
   fd_accdb_shmem_t * accdb_shmem = fd_accdb_shmem_join( _accdb_shmem );
@@ -2381,10 +2488,12 @@ unprivileged_init( fd_topo_t const *      topo,
 
   ctx->gui_out = out1( topo, tile, "snapin_gui", ctx->tile_idx );
 
-  for( ulong i=0UL; i<ctx->lane_cnt; i++ ) {
+  for( ulong i=0UL; i<tile->in_cnt; i++ ) {
     fd_topo_link_t const * in_link = &topo->links[ tile->in_link_id[ i ] ];
-    FD_TEST( 0==strcmp( in_link->name, "snapdc_in" ) );
-    FD_TEST( in_link->kind_id==i );
+    if( i<ctx->lane_cnt ) {
+      FD_TEST( 0==strcmp( in_link->name, "snapdc_in" ) );
+      FD_TEST( in_link->kind_id==i );
+    }
     fd_topo_wksp_t const * in_wksp = &topo->workspaces[ topo->objs[ in_link->dcache_obj_id ].wksp_id ];
     ctx->in[ i ].wksp   = in_wksp->wksp;
     ctx->in[ i ].chunk0 = fd_dcache_compact_chunk0( ctx->in[ i ].wksp, in_link->dcache );

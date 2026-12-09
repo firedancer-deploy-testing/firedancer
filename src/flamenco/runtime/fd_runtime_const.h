@@ -22,7 +22,8 @@ FD_PROTOTYPES_BEGIN
 #define FD_RUNTIME_MAX_STAKE_ACCOUNTS (2150000UL)
 
 /* FD_RUNTIME_MAX_STAKE_DELEGATION_DISK_RECORDS is the maximum number
-   of records in each stake-delegation disk tier. */
+   of stake-delegation delta records on disk.  The disk root capacity
+   is FD_RUNTIME_MAX_STAKE_ACCOUNTS plus twice this limit. */
 
 #define FD_RUNTIME_MAX_STAKE_DELEGATION_DISK_RECORDS (100000000UL)
 
@@ -54,19 +55,20 @@ FD_PROTOTYPES_BEGIN
 #define FD_RUNTIME_ACC_SZ_MAX (10UL<<20) /* 10MiB */
 
 /* Bound the number of distinct writable accounts that can enter the
-   cost tracker in a 200ms block with raise_block_limits_to_100m, a 50M
-   CU block (FD_SLOT_PARAMS_200MS_MAX_BLOCK_UNITS*100/60).  Clusters
-   with a larger block cost limit (slower slots or [development.bench])
-   are not supported.  A transaction with w writable accounts costs at
-   least 720+300*w CUs and carries at most 64 writable accounts.  Thus W
-   writables need at least ceil(W/64) transactions:
+   cost tracker in a 200ms block, a 50M CU block
+   (FD_SLOT_PARAMS_200MS_MAX_BLOCK_UNITS).  Clusters with a larger block
+   cost limit (slower slots or [development.bench]) are not supported.
+   A transaction with w writable accounts costs at least 720+300*w CUs
+   and carries at most MAX_TX_ACCOUNT_LOCKS (96) writable accounts.  Thus
+   W writables need at least ceil(W/96) transactions:
 
-     300*W + 720*ceil(W/64) <= 50000000
+     300*W + 720*ceil(W/96) <= 50000000
 
-   The largest solution is 160640: 2510 full 64-account transactions
-   cost 49999200 CUs.  A 160641st writable would cost 50000220 CUs. */
+   The largest solution is 162601: 1693 full 96-account transactions
+   cost 49977360 CUs, and one more with 73 writables brings the total to
+   49999980 CUs.  A 162602nd writable would cost 50000280 CUs. */
 
-#define FD_RUNTIME_MAX_TXN_ACC_WRITES_PER_SLOT (160640UL)
+#define FD_RUNTIME_MAX_TXN_ACC_WRITES_PER_SLOT (162601UL)
 
 /* With 100M stake accounts, ceil(100M/4096)=24415 partitions.
    Assuming uniform hashing, one partition has
@@ -79,7 +81,7 @@ FD_PROTOTYPES_BEGIN
    on the number of unique accounts that can be written to in a single
    slot.  The worst case can be defined by:
    1. Worst case number of writable accounts in a slot from worst-case
-      transactions.  This bound comes from the cost tracker: 160640.
+      transactions.  This bound comes from the cost tracker: 162601.
    2. During partitioned epoch rewards.  A reasonable upper bound is
       8192 accounts per stake partition since the odds of this happening
       are very very low.
@@ -97,11 +99,18 @@ FD_PROTOTYPES_BEGIN
       - Leader Vote Account (Alpenglow)
    4. Alpenglow rewards can touch the full VAT vote set up to 2 times.
       This happens in the case near the epoch boundary where the reward
-      cert and the finalization cert are in two different epochs. */
+      cert and the finalization cert are in two different epochs.
+   5. An arbitrary amount of padding (4096 accounts) to account for
+      the fact that there are a small number of accesses with no
+      protocol bound, for example feature gate activations.
+      Note that feature gate activations are limited to the pubkeys in
+      Firedancer's feature map, so these are not unbounded, but there
+      is not a strict protocol bound. 4096 gives us a lot of headroom. */
 #define FD_RUNTIME_MAX_ACC_WRITES_PER_SLOT (FD_RUNTIME_MAX_TXN_ACC_WRITES_PER_SLOT + \
                                             FD_RUNTIME_MAX_EPOCH_REWARD_ACC_WRITES_PER_SLOT + \
                                             9UL + \
-                                            (2UL * FD_RUNTIME_MAX_VAT_VOTE_ACCOUNTS))
+                                            (2UL * FD_RUNTIME_MAX_VAT_VOTE_ACCOUNTS) + \
+                                            4096UL)
 
 /* FD_RUNTIME_ACC_DATA_GROWTH_MAX_PER_TXN is the protocol level hardcoded
    limit on the total account data growth (sum of resize deltas) across a
@@ -112,11 +121,6 @@ FD_PROTOTYPES_BEGIN
    static asserts in those headers. */
 
 #define FD_RUNTIME_ACC_DATA_GROWTH_MAX_PER_TXN (2UL*FD_RUNTIME_ACC_SZ_MAX) /* 20MiB */
-
-/* FD_RUNTIME_WRITABLE_ACCOUNTS_MAX is the protocol level hardcoded
-   limit of writable accounts per transaction. */
-
-#define FD_RUNTIME_WRITABLE_ACCOUNTS_MAX (64UL)
 
 /* Genesis creation times for major Solana clusters */
 
@@ -140,6 +144,8 @@ FD_PROTOTYPES_BEGIN
 #define FD_MAX_INSTRUCTION_TRACE_LENGTH (64UL)
 /* https://github.com/anza-xyz/agave/blob/f70ab5598ccd86b216c3928e4397bf4a5b58d723/compute-budget/src/compute_budget.rs#L13 */
 #define FD_MAX_INSTRUCTION_STACK_DEPTH  (5UL)
+/* https://github.com/anza-xyz/agave/blob/v4.3.0/program-runtime/src/execution_budget.rs#L10 */
+#define FD_MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268 (9UL)
 
 
 #define FD_RUNTIME_VM_TRACE_EVENT_MAX (128UL<<20)
@@ -155,41 +161,28 @@ FD_PROTOTYPES_BEGIN
 
 /* The bpf loader's serialization footprint (the size of the per-stack-
    frame input region buffer) is bounded by FD_BPF_LOADER_INPUT_REGION_
-   FOOTPRINT / BPF_LOADER_SERIALIZATION_FOOTPRINT below; see the comment
-   there for the derivation.  Briefly: per-account fixed overhead
-   (metadata + per-account resize headroom + alignment) for up to 64
-   unique accounts, plus the total account-data body bounded once by the
-   per-transaction loaded-data cap (64 MiB) plus the per-transaction data
-   growth cap (20 MiB), plus instruction/program-id/pointer-array
-   trailers.  This is far tighter than the previous 64 * 10MiB worst
-   case, which assumed all 64 accounts could simultaneously be at the
-   per-account max size (the loaded-data + growth caps make that
-   impossible). */
+   FOOTPRINT / BPF_LOADER_SERIALIZATION_FOOTPRINT below: account
+   metadata plus the instruction/program-id/pointer-array trailers. */
 #define MAX_PERMITTED_DATA_INCREASE (10240UL) // 10KB
 #define FD_BPF_ALIGN_OF_U128        (8UL)
 #define FD_ACCOUNT_REC_ALIGN        (8UL)
 /* https://github.com/anza-xyz/sbpf/blob/v0.12.2/src/ebpf.rs#L37-L38 */
 #define FD_RUNTIME_EBPF_HOST_ALIGN  (16UL)
 
-/* FD_BPF_LOADER_UNIQUE_ACCOUNT_FIXED_FOOTPRINT is the per-unique-account
-   serialization overhead EXCLUDING the account's data body: the fixed
-   metadata fields, plus the realloc headroom (MAX_PERMITTED_DATA_INCREASE)
-   and the worst-case per-account alignment padding (FD_BPF_ALIGN_OF_U128).
-   The account data body itself is bounded separately, at the region level,
-   by the per-transaction loaded-accounts-data cap (see below). */
-#define FD_BPF_LOADER_UNIQUE_ACCOUNT_FIXED_FOOTPRINT                                                                                                        \
-                                              (1UL                         /* dup byte          */                                                        + \
-                                               sizeof(uchar)               /* is_signer         */                                                        + \
-                                               sizeof(uchar)               /* is_writable       */                                                        + \
-                                               sizeof(uchar)               /* executable        */                                                        + \
-                                               sizeof(uint)                /* original_data_len */                                                        + \
-                                               sizeof(fd_pubkey_t)         /* key               */                                                        + \
-                                               sizeof(fd_pubkey_t)         /* owner             */                                                        + \
-                                               sizeof(ulong)               /* lamports          */                                                        + \
-                                               sizeof(ulong)               /* data len          */                                                        + \
-                                               FD_BPF_ALIGN_OF_U128        /* per-account data alignment padding */                                       + \
-                                               MAX_PERMITTED_DATA_INCREASE /* realloc headroom (additive to loaded size) */                               + \
-                                               sizeof(ulong))              /* rent_epoch        */
+/* FD_BPF_LOADER_UNIQUE_ACCOUNT_FOOTPRINT is the serialization footprint
+   of a unique account's metadata. */
+#define FD_BPF_LOADER_UNIQUE_ACCOUNT_FOOTPRINT                                     \
+                                              (1UL                  /* dup byte          */ + \
+                                               sizeof(uchar)        /* is_signer         */ + \
+                                               sizeof(uchar)        /* is_writable       */ + \
+                                               sizeof(uchar)        /* executable        */ + \
+                                               sizeof(uint)         /* original_data_len */ + \
+                                               sizeof(fd_pubkey_t)  /* key               */ + \
+                                               sizeof(fd_pubkey_t)  /* owner             */ + \
+                                               sizeof(ulong)        /* lamports          */ + \
+                                               sizeof(ulong)        /* data len          */ + \
+                                               FD_BPF_ALIGN_OF_U128 /* alignment padding */ + \
+                                               sizeof(ulong))       /* rent_epoch        */
 #define FD_BPF_LOADER_DUPLICATE_ACCOUNT_FOOTPRINT (8UL) /* 1 dup byte + 7 bytes for padding */
 
 /* FD_SYSVAR_INSTRUCTIONS_FOOTPRINT bounds the worst-case serialized
@@ -226,47 +219,13 @@ FD_PROTOTYPES_BEGIN
 #define FD_SYSVAR_INSTRUCTIONS_FOOTPRINT (81920UL)
 
 /* FD_BPF_LOADER_INPUT_REGION_FOOTPRINT bounds the bytes a single
-   instruction can serialize into one input region.
-
-   The account data bodies are NOT bounded by account_lock_limit *
-   FD_RUNTIME_ACC_SZ_MAX (64 * 10 MiB = 640 MiB): a transaction is
-   rejected before execution (and therefore before serialization) if the
-   sum of its loaded account data exceeds
-   FD_VM_LOADED_ACCOUNTS_DATA_SIZE_LIMIT (see
-   fd_executor_load_transaction_accounts ->
-   fd_increase_calculated_data_size, called from
-   fd_runtime_pre_execute_check before fd_execute_txn).  Note that this
-   does not include the instructions sysvar, as this is not counted
-   towards the loaded accounts data size limit.  An instruction
-   serializes a subset of the transaction's (<= account_lock_limit
-   unique) accounts, each unique account's data copied at most once (dups
-   cost 8 bytes).
-
-   However, a program may GROW account data during execution before a
-   later instruction (or CPI) re-serializes it.  Total account-data
-   growth across a transaction is itself capped, at
-   FD_RUNTIME_ACC_DATA_GROWTH_MAX_PER_TXN (== fd_borrowed_account.h's
-   MAX_PERMITTED_ACCOUNT_DATA_ALLOCS_PER_TXN, which fd_borrowed_account.c
-   enforces by rejecting any resize that pushes accounts_resize_delta
-   over the cap).  So the worst-case account-data body serialized by any
-   one instruction is bounded by
-
-     FD_VM_LOADED_ACCOUNTS_DATA_SIZE_LIMIT          (initial loaded data)
-   + FD_RUNTIME_ACC_DATA_GROWTH_MAX_PER_TXN         (max growth this txn)
-
-   i.e. 64 MiB + 20 MiB = 84 MiB.  We charge the data bodies once at the
-   region level with that combined bound, plus the fixed per-account
-   overhead (metadata + per-account realloc headroom + alignment).
-
-   When direct_mapping is enabled the data body is mapped rather than
-   copied, so it costs nothing in this buffer at all. */
-#define FD_BPF_LOADER_INPUT_REGION_FOOTPRINT(account_lock_limit, direct_mapping)                                                                          \
+   instruction can serialize into one input region.  An instruction
+   serializes at most account_lock_limit unique accounts; the remaining
+   instruction accounts are duplicates. */
+#define FD_BPF_LOADER_INPUT_REGION_FOOTPRINT(account_lock_limit)                                                                                    \
                                               (FD_ULONG_ALIGN_UP( (sizeof(ulong)                      /* acct_cnt       */                          +     \
-                                                                   account_lock_limit*FD_BPF_LOADER_UNIQUE_ACCOUNT_FIXED_FOOTPRINT                  +     \
-                                                                   ((direct_mapping) ? 0UL : ((ulong)FD_VM_LOADED_ACCOUNTS_DATA_SIZE_LIMIT +              \
-                                                                                              (ulong)FD_RUNTIME_ACC_DATA_GROWTH_MAX_PER_TXN))       +     \
-                                                                   FD_SYSVAR_INSTRUCTIONS_FOOTPRINT                                                 +     \
-                                                                   (FD_TXN_INSTR_ACCT_MAX-account_lock_limit)*FD_BPF_LOADER_DUPLICATE_ACCOUNT_FOOTPRINT + \
+                                                                   (account_lock_limit)*FD_BPF_LOADER_UNIQUE_ACCOUNT_FOOTPRINT                      +     \
+                                                                   (FD_TXN_INSTR_ACCT_MAX-(account_lock_limit))*FD_BPF_LOADER_DUPLICATE_ACCOUNT_FOOTPRINT + \
                                                                    sizeof(ulong)                      /* instr data len */                          +     \
                                                                    FD_RUNTIME_CPI_MAX_INSTR_DATA_LEN  /* instr data  */                             +     \
                                                                    sizeof(fd_pubkey_t)                /* program id     */                          +     \
@@ -274,9 +233,7 @@ FD_PROTOTYPES_BEGIN
                                                                    FD_TXN_INSTR_ACCT_MAX*sizeof(ulong) /* direct_account_pointers_in_program_input */),   \
                                                                    FD_RUNTIME_EBPF_HOST_ALIGN ))
 
-
-
-#define BPF_LOADER_SERIALIZATION_FOOTPRINT (FD_BPF_LOADER_INPUT_REGION_FOOTPRINT(64UL, 0))
+#define BPF_LOADER_SERIALIZATION_FOOTPRINT (FD_BPF_LOADER_INPUT_REGION_FOOTPRINT(MAX_TX_ACCOUNT_LOCKS))
 
 #define FD_HARD_FORKS_MAX (64UL)
 

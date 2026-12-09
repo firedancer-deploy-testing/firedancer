@@ -29,6 +29,7 @@ fd_config_extract_podf( uchar *        pod,
   CFG_POP      ( uint,   layout.execrp_tile_count                            );
   CFG_POP      ( uint,   layout.sign_tile_count                              );
   CFG_POP      ( uint,   layout.resolv_tile_count                            );
+  CFG_POP      ( uint,   layout.dedup_tile_count                             );
   CFG_POP      ( uint,   layout.execle_tile_count                            );
   CFG_POP      ( uint,   layout.gossvf_tile_count                            );
   CFG_POP      ( uint,   layout.snapdc_tile_count                            );
@@ -140,7 +141,6 @@ fd_config_extract_pod( uchar *       pod,
 
   CFG_POP      ( ushort, consensus.expected_shred_version                 );
   CFG_POP      ( cstr,   consensus.expected_genesis_hash                  );
-  CFG_POP      ( boolau, consensus.wait_for_vote_to_start_leader          );
 
   CFG_POP      ( cstr,   layout.affinity                                  );
   CFG_POP      ( cstr,   layout.blocklist_cores                           );
@@ -158,7 +158,7 @@ fd_config_extract_pod( uchar *       pod,
   CFG_POP      ( cstr,   net.provider                                     );
   CFG_POP      ( uint,   net.ingress_buffer_size                          );
   CFG_POP      ( cstr,   net.xdp.xdp_mode                                 );
-  CFG_POP      ( boolau, net.xdp.xdp_zero_copy                            );
+  CFG_POP      ( boolaf, net.xdp.xdp_zero_copy                            );
   CFG_POP      ( cstr,   net.xdp.poll_mode                                );
   CFG_POP      ( uint,   net.xdp.xdp_rx_queue_size                        );
   CFG_POP      ( uint,   net.xdp.xdp_tx_queue_size                        );
@@ -168,6 +168,7 @@ fd_config_extract_pod( uchar *       pod,
   CFG_POP      ( boolau, net.xdp.native_bond                              );
   CFG_POP      ( uint,   net.mlx5.rx_queue_size                           );
   CFG_POP      ( uint,   net.mlx5.tx_queue_size                           );
+  CFG_POP      ( uint,   net.iavf.vf_index                                );
   CFG_POP      ( uint,   net.iavf.rx_queue_size                           );
   CFG_POP      ( uint,   net.iavf.tx_queue_size                           );
   CFG_POP      ( uint,   net.socket.receive_buffer_size                   );
@@ -345,13 +346,11 @@ fd_config_extract_pod( uchar *       pod,
         FD_LOG_ERR(( "failed to remove deprecated key `%s`", key ));   \
     }                                                                  \
   } while(0)
+# define CFG_DEPRECATED_( path ) CFG_DEPRECATED( path );
 
-  CFG_DEPRECATED( development.bundle.ssl_heap_size_mib );
-  CFG_DEPRECATED( tiles.tower.write_vote_history_file );
-  CFG_DEPRECATED( tiles.repair.slot_max );
-  CFG_DEPRECATED( tiles.txsend.txsend_src_port );
-  CFG_DEPRECATED( consensus.alpenglow );
+  FD_CONFIG_DEPRECATED_KEYS( CFG_DEPRECATED_ )
 
+# undef CFG_DEPRECATED_
 # undef CFG_DEPRECATED
 
   if( FD_UNLIKELY( !fdctl_pod_find_leftover( pod ) ) ) return NULL;

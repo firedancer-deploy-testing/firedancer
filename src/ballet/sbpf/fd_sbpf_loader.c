@@ -6,6 +6,12 @@
 
 #include <stdio.h>
 
+fd_sbpf_syscall_t const fd_sbpf_syscall_tbl[ FD_SBPF_SYSCALL_SLOT_CNT ] = {
+# define X( key, name, func, gate_ ) [ FD_SBPF_SYSCALL_SLOT( key ) ] = { key, gate_ },
+  FD_SBPF_SYSCALLS( X )
+# undef X
+};
+
 /* ELF loader, part 1 **************************************************
 
    Start with a static piece of scratch memory and do basic validation
@@ -214,7 +220,7 @@ fd_sbpf_program_delete( fd_sbpf_program_t * mem ) {
 struct fd_sbpf_loader {
   /* External objects */
   ulong *              calldests; /* owned by program. NULL if calldests_max = 0 or SBPF v3+ */
-  fd_sbpf_syscalls_t * syscalls;  /* owned by caller */
+  uint                 syscall_set;
 };
 typedef struct fd_sbpf_loader fd_sbpf_loader_t;
 
@@ -346,15 +352,11 @@ fd_sbpf_register_function_hashed_legacy( fd_sbpf_loader_t *  loader,
      registry. Fail if the target PC is present there.
 
      https://github.com/anza-xyz/sbpf/blob/v0.12.2/src/program.rs#L161-L163 */
-  if( FD_UNLIKELY( fd_sbpf_syscalls_query( loader->syscalls, pc_hash, NULL ) ) ) {
+  if( FD_UNLIKELY( fd_sbpf_syscall_test( pc_hash, loader->syscall_set ) ) ) {
     return FD_SBPF_ELF_ERR_SYMBOL_HASH_COLLISION;
   }
 
-  /* Insert the target PC into the calldests set if it's not the
-     entrypoint.  Due to the nature of our calldests, we also want to
-     make sure that target_pc <= calldests_max, the call destination is
-     guaranteed not a valid program counter (therefore does not need to
-     be registered). */
+  /* Register non-entrypoint targets that fit within the calldests set. */
   if( FD_LIKELY( !is_entrypoint &&
                  loader->calldests &&
                  fd_sbpf_calldests_valid_idx( loader->calldests, target_pc ) ) ) {
@@ -709,7 +711,7 @@ fd_sbpf_r_bpf_64_32( fd_sbpf_loader_t *              loader,
          https://github.com/anza-xyz/sbpf/blob/v0.12.2/src/elf.rs#L1281-L1294 */
       key = fd_murmur3_32(name, name_len, 0UL );
       if( FD_UNLIKELY( config->reject_broken_elfs &&
-                       fd_sbpf_syscalls_query( loader->syscalls, key, NULL )==NULL ) ) {
+                       !fd_sbpf_syscall_test( key, loader->syscall_set ) ) ) {
         return FD_SBPF_ELF_ERR_UNRESOLVED_SYMBOL;
       }
     }
@@ -2089,13 +2091,13 @@ int
 fd_sbpf_program_load( fd_sbpf_program_t *             prog,
                       void const *                    bin,
                       ulong                           bin_sz,
-                      fd_sbpf_syscalls_t *            syscalls,
+                      uint                            syscall_set,
                       fd_sbpf_loader_config_t const * config,
                       void *                          scratch,
                       ulong                           scratch_sz ) {
   fd_sbpf_loader_t loader = {
-    .calldests = prog->calldests,
-    .syscalls  = syscalls,
+    .calldests   = prog->calldests,
+    .syscall_set = syscall_set,
   };
 
   /* Invoke strict vs lenient loader
@@ -2104,6 +2106,7 @@ fd_sbpf_program_load( fd_sbpf_program_t *             prog,
   if( FD_UNLIKELY( fd_sbpf_enable_stricter_elf_headers_enabled( prog->info.sbpf_version ) ) ) {
     return fd_sbpf_program_load_strict( prog, bin );
   }
+  loader.syscall_set &= ~FD_SBPF_SYSCALL_MULTI3; /* SBPF V3+ only */
   return fd_sbpf_program_load_lenient( prog, bin, bin_sz, &loader, config, scratch, scratch_sz );
 }
 

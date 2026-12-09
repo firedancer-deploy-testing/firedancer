@@ -285,15 +285,9 @@ fd_vm_cpi_update_caller_account_region( fd_vm_t *                              v
     fd_vm_acc_region_meta_t * acc_region_meta = &vm->acc_region_metas[ translated_account->index_in_caller ];
     fd_vm_input_region_t *    region          = &vm->input_mem_regions[ acc_region_meta->region_idx + 1UL ];
 
-    /* Note that we don't special-case direct mapping here, as Agave does,
-       because we do not create regions using CoW upon resize like Agave does.
-
-       Therefore we do not need the logic in the Agave code to create a new
-       region, as we have already created all the regions for each account.
-
-       Therefore we do not have equivalents of Agave's
-       modify_memory_region_of_account and create_memory_region_of_account
-       functions, but we instead inline this logic directly below. */
+    /* Serialization already created a data region for every account,
+       so Agave's modify_memory_region_of_account and
+       create_memory_region_of_account reduce to the update below. */
     /* https://github.com/anza-xyz/agave/blob/v4.0.0-beta.7/program-runtime/src/cpi.rs#L1301-L1307 */
     /* https://github.com/anza-xyz/agave/blob/v4.0.0-beta.7/program-runtime/src/serialization.rs#L23-L35 */
     region->region_sz = (uint)fd_borrowed_account_get_data_len( borrowed_account );
@@ -302,6 +296,10 @@ fd_vm_cpi_update_caller_account_region( fd_vm_t *                              v
     int is_writable = fd_borrowed_account_can_data_be_changed( borrowed_account, &err );
 
     region->is_writable = (uchar)is_writable && ( err == FD_EXECUTOR_INSTR_SUCCESS );
+
+    /* CPI can change cached input bounds and write permissions. */
+    vm->region_ld_sz[ FD_VM_INPUT_REGION ] = 0U;
+    vm->region_st_sz[ FD_VM_INPUT_REGION ] = 0U;
   }
 
   return FD_VM_SUCCESS;
@@ -340,7 +338,6 @@ Returns 1 if authorized, 0 otherwise.
 */
 static inline int
 fd_vm_syscall_cpi_check_authorized_program( fd_pubkey_t const * program_id,
-                                            fd_bank_t *         bank,
                                             uchar const *       instruction_data,
                                             ulong               instruction_data_len ) {
   /* FIXME: do this in a branchless manner? using bitwise comparison would probably be faster */
@@ -350,8 +347,7 @@ fd_vm_syscall_cpi_check_authorized_program( fd_pubkey_t const * program_id,
            ( fd_vm_syscall_cpi_check_id(program_id, fd_solana_bpf_loader_upgradeable_program_id.key) &&
              !(( instruction_data_len != 0 && instruction_data[0] == FD_BPF_INSTR_UPGRADE ) ||
                ( instruction_data_len != 0 && instruction_data[0] == FD_BPF_INSTR_SET_AUTHORITY ) ||
-               ( FD_FEATURE_ACTIVE_BANK( bank, enable_bpf_loader_set_authority_checked_ix ) &&
-                 ( instruction_data_len != 0 && instruction_data[0] == FD_BPF_INSTR_SET_AUTHORITY_CHECKED )) ||
+               ( instruction_data_len != 0 && instruction_data[0] == FD_BPF_INSTR_SET_AUTHORITY_CHECKED ) ||
                ( instruction_data_len != 0 && instruction_data[0] == FD_BPF_INSTR_CLOSE ))) ||
            fd_vm_syscall_cpi_is_precompile( program_id ) );
 }
@@ -411,16 +407,8 @@ ulong vm_syscall_cpi_data_len_vaddr_c( ulong acct_info_vaddr, ulong data_len_had
 /* https://github.com/anza-xyz/agave/blob/v3.0.4/syscalls/src/cpi.rs#L304 */
 #define VM_SYSCALL_CPI_ACC_INFO_DATA_VADDR( vm, acc_info, decl ) \
   ulong decl = acc_info->data_addr;
-#define VM_SYSCALL_CPI_ACC_INFO_DATA( vm, acc_info, decl ) \
-  uchar * decl = FD_VM_MEM_SLICE_HADDR_ST( vm, acc_info->data_addr, alignof(uchar), acc_info->data_sz ); \
-  ulong FD_EXPAND_THEN_CONCAT2(decl, _vm_addr) = acc_info->data_addr; \
-  ulong FD_EXPAND_THEN_CONCAT2(decl, _len) = acc_info->data_sz;
-
 #define VM_SYSCALL_CPI_ACC_INFO_METADATA( vm, acc_info, decl ) \
   ulong FD_EXPAND_THEN_CONCAT2(decl, _vm_addr) = acc_info->data_addr; \
-  ulong FD_EXPAND_THEN_CONCAT2(decl, _len) = acc_info->data_sz;
-
-#define VM_SYSCALL_CPI_SET_ACC_INFO_DATA_GET_LEN( vm, acc_info, decl ) \
   ulong FD_EXPAND_THEN_CONCAT2(decl, _len) = acc_info->data_sz;
 
 #include "fd_vm_syscall_cpi_common.c"
@@ -446,9 +434,7 @@ ulong vm_syscall_cpi_data_len_vaddr_c( ulong acct_info_vaddr, ulong data_len_had
 #undef VM_SYSCALL_CPI_ACC_INFO_LAMPORTS_VADDR
 #undef VM_SYSCALL_CPI_ACC_INFO_LAMPORTS
 #undef VM_SYSCALL_CPI_ACC_INFO_DATA_VADDR
-#undef VM_SYSCALL_CPI_ACC_INFO_DATA
 #undef VM_SYSCALL_CPI_ACC_INFO_METADATA
-#undef VM_SYSCALL_CPI_SET_ACC_INFO_DATA_GET_LEN
 
 /**********************************************************************
    CROSS PROGRAM INVOCATION (Rust ABI)
@@ -495,8 +481,7 @@ ulong vm_syscall_cpi_data_len_vaddr_c( ulong acct_info_vaddr, ulong data_len_had
 
 /* https://github.com/anza-xyz/agave/blob/v4.0.0-beta.3/program-runtime/src/cpi.rs#L367-L378 */
 #define VM_SYSCALL_CPI_ACC_INFO_DATA_VADDR( vm, acc_info, decl )                                                                                   \
-    if( FD_UNLIKELY( vm->syscall_parameter_address_restrictions &&                                                                                 \
-                     vm_syscall_cpi_acc_info_rc_refcell_as_ptr( acc_info->data_box_addr ) >= FD_VM_MEM_MAP_INPUT_REGION_START ) ) {                \
+    if( FD_UNLIKELY( vm_syscall_cpi_acc_info_rc_refcell_as_ptr( acc_info->data_box_addr ) >= FD_VM_MEM_MAP_INPUT_REGION_START ) ) {                \
       FD_VM_ERR_FOR_LOG_SYSCALL( vm, FD_VM_SYSCALL_ERR_INVALID_POINTER );                                                                          \
       return FD_VM_SYSCALL_ERR_INVALID_POINTER;                                                                                                    \
     }                                                                                                                                              \
@@ -509,18 +494,6 @@ ulong vm_syscall_cpi_data_len_vaddr_c( ulong acct_info_vaddr, ulong data_len_had
 /* https://github.com/anza-xyz/agave/blob/v3.0.4/syscalls/src/cpi.rs#L212-L221 */
 #define VM_SYSCALL_CPI_ACC_INFO_DATA_LEN_VADDR( vm, acc_info, decl ) \
     ulong decl = fd_ulong_sat_add( vm_syscall_cpi_acc_info_rc_refcell_as_ptr( acc_info->data_box_addr ), sizeof(ulong) );
-
-#define VM_SYSCALL_CPI_ACC_INFO_DATA( vm, acc_info, decl )                                                                                         \
-    /* Translate the vaddr to the slice */                                                                                                         \
-    fd_vm_vec_t const * FD_EXPAND_THEN_CONCAT2(decl, _hptr_) =                                                                                     \
-      FD_VM_MEM_HADDR_LD( vm, vm_syscall_cpi_acc_info_rc_refcell_as_ptr( acc_info->data_box_addr ), FD_VM_RC_REFCELL_ALIGN, sizeof(fd_vm_vec_t) ); \
-    /* Declare the vaddr of the slice's underlying byte array */                                                                                   \
-    ulong FD_EXPAND_THEN_CONCAT2(decl, _vm_addr) = FD_EXPAND_THEN_CONCAT2(decl, _hptr_)->addr;                                                     \
-    /* Declare the size of the slice's underlying byte array */                                                                                    \
-    ulong FD_EXPAND_THEN_CONCAT2(decl, _len) = FD_EXPAND_THEN_CONCAT2(decl, _hptr_)->len;                                                          \
-    /* Translate the vaddr to the underlying byte array */                                                                                         \
-    uchar * decl = FD_VM_MEM_SLICE_HADDR_ST(                                                                                                       \
-      vm, FD_EXPAND_THEN_CONCAT2(decl, _hptr_)->addr, alignof(uchar), FD_EXPAND_THEN_CONCAT2(decl, _hptr_)->len );
 
 #define VM_SYSCALL_CPI_ACC_INFO_METADATA( vm, acc_info, decl )                                                                                     \
     /* Translate the vaddr to the slice */                                                                                                         \
@@ -536,9 +509,6 @@ ulong vm_syscall_cpi_data_len_vaddr_c( ulong acct_info_vaddr, ulong data_len_had
 
 #define VM_SYSCALL_CPI_ACC_INFO_DATA_RC_REFCELL_VADDR( vm, acc_info, decl ) \
     ulong decl = vm_syscall_cpi_acc_info_rc_refcell_as_ptr( acc_info->data_box_addr );
-
-#define VM_SYSCALL_CPI_SET_ACC_INFO_DATA_GET_LEN( vm, acc_info, decl ) \
-  ulong FD_EXPAND_THEN_CONCAT2(decl, _len) = FD_EXPAND_THEN_CONCAT2(decl, _hptr_)->len;
 
 #include "fd_vm_syscall_cpi_common.c"
 
@@ -563,9 +533,7 @@ ulong vm_syscall_cpi_data_len_vaddr_c( ulong acct_info_vaddr, ulong data_len_had
 #undef VM_SYSCALL_CPI_ACC_INFO_LAMPORTS_VADDR
 #undef VM_SYSCALL_CPI_ACC_INFO_LAMPORTS
 #undef VM_SYSCALL_CPI_ACC_INFO_DATA_VADDR
-#undef VM_SYSCALL_CPI_ACC_INFO_DATA
 #undef VM_SYSCALL_CPI_ACC_INFO_DATA_LEN_VADDR
 #undef VM_SYSCALL_CPI_ACC_INFO_METADATA
 #undef VM_SYSCALL_CPI_ACC_INFO_LAMPORTS_RC_REFCELL_VADDR
 #undef VM_SYSCALL_CPI_ACC_INFO_DATA_RC_REFCELL_VADDR
-#undef VM_SYSCALL_CPI_SET_ACC_INFO_DATA_GET_LEN

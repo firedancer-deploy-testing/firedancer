@@ -1,7 +1,6 @@
 #ifndef HEADER_fd_src_discof_replay_fd_replay_tile_private_h
 #define HEADER_fd_src_discof_replay_fd_replay_tile_private_h
 
-#include "fd_vote_tracker.h"
 #include "../../disco/fd_clock_tile.h"
 #include "../../disco/store/fd_store.h"
 #include "../../disco/bundle/fd_bundle_crank.h"
@@ -46,8 +45,8 @@ struct fd_replay_out_link {
 typedef struct fd_replay_out_link fd_replay_out_link_t;
 
 struct fd_block_id_ele {
-  fd_hash_t     latest_mr;  /* merkle root of the latest observed FEC set.  This is NEVER the
-                               block id: on completion it holds the last FEC set's merkle root,
+  fd_hash_t     latest_mr;  /* merkle root of the latest observed FEC set (the boot bank uses
+                               its block id).  On completion it holds the last FEC set's merkle root,
                                which the next block's shreds chain off (the cmr). */
   fd_hash_t     dmr;        /* block id (double merkle root).  Only valid once block_id_seen is
                                set. */
@@ -100,9 +99,9 @@ typedef struct fd_replay_txn_timing_slot fd_replay_txn_timing_slot_t;
 #define POOL_NEXT pool.next
 #include "../../util/tmpl/fd_pool.c"
 
-/* fd_ag_block_id_map indexes the same fd_block_id_ele_t array by the
+/* fd_block_id_map indexes the same fd_block_id_ele_t array by the
    compound {slot, block_id} key.  A block that is still being received
-   through turbing is keyed by {slot, 0}: the DMR is only known once the
+   through turbine is keyed by {slot, 0}: the DMR is only known once the
    slot-complete FEC arrives. FECs of a block thus resolve their bank
    via {slot, 0} without any per-FEC re-keying; on slot complete the
    entry is re-keyed once to the real {slot, block_id}.
@@ -190,16 +189,9 @@ struct fd_replay_tile {
   int             store_disk_fd;
   fd_banks_t *    banks;
 
-  /* This flag is 1 If we have seen a vote signature that our node has
-     sent out get rooted at least one time.  The value is 0 otherwise.
-     We can't become leader and pack blocks until this flag has been
-     set.  This parallels the Agave 'has_new_vote_been_rooted'. */
-  int identity_vote_rooted;
-  int wait_for_vote_to_start_leader; /* FD_BOOLAU_{FALSE,TRUE,AUTO} */
-
   /* vote_account_staked is 1 if stake was delegated to our vote
-     account at boot.  vote_account_inadmissible is 1 while our staked
-     vote account fails the admission ticket filter, or passes it but
+     account in the current root epoch.  vote_account_inadmissible is 1
+     while our staked vote account fails the admission ticket filter, or passes it but
      has not yet been admitted at an epoch boundary. */
   int vote_account_staked;
   int vote_account_inadmissible;
@@ -241,9 +233,6 @@ struct fd_replay_tile {
 
   fd_replay_footer_end_t * footer_end;            /* Indexed by bank idx. */
   ulong                    rewards_in_flight_cnt; /* Reward slices out on exec tiles, over every bank. */
-
-  ulong                vote_tracker_seed;
-  fd_vote_tracker_t *  vote_tracker;
 
   uint has_genesis_hash:1;
   uint has_cluster_type:1;
@@ -488,6 +477,9 @@ struct fd_replay_tile {
   ulong       leader_tips;
   fd_block_footer_t leader_footer[ 1 ];
 
+  char        leader_user_agent[ FD_BLOCK_FOOTER_USER_AGENT_MAX+1UL ];
+  ulong       leader_user_agent_len;
+
   fd_votor_certed_t votor_final[ 1 ];                                                /* highest finalization, fast over slow at the same slot */
   fd_votor_leader_t votor_leader[ 1 ];                                               /* ParentReady trigger behind next_leader_slot     */
   ulong             votor_parent_ready_slot;                                         /* highest window start certs made ParentReady   */
@@ -533,7 +525,6 @@ struct fd_replay_tile {
   } leader_stats;
 
   fd_pubkey_t      identity_pubkey[1];
-  ulong            identity_idx;
   int              identity_dirty;
 
   int              has_vote_account;

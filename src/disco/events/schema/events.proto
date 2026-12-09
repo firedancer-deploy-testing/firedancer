@@ -410,6 +410,7 @@ enum AdminCommandType {
   ADMIN_COMMAND_TYPE_REMOVE_ALL_AUTHORIZED_VOTERS = 4;  // Remove every authorized voter key.
   ADMIN_COMMAND_TYPE_SNAPSHOT_CREATE = 5;  // Request creation of a snapshot.
   ADMIN_COMMAND_TYPE_FAILOVER_PROMOTE = 6;  // Take over the identity specified by the given keypair from the machine currently running it.
+  ADMIN_COMMAND_TYPE_ADD_SHRED_DESTINATION = 7;  // Add a destination for retransmitted or leader shreds.
 }
 
 // The result of processing the admin command.
@@ -3436,7 +3437,7 @@ message MetricsShredRepairLeadDelayNanos {
   uint64 sum = 17;
 }
 
-// Shreds assigned to this tile that passed the initial parse and chained check, by processing result, plus received frags that failed the initial parse; InitialRejected and FecFatalRejected are subsets of Rejected
+// Shreds assigned to this tile that passed the initial parse, by processing result, plus received frags that failed the initial parse; InitialRejected and FecFatalRejected are subsets of Rejected
 message MetricsShredProcessed {
   // Shred was for a slot whose leader is unknown
   uint64 leader_unknown = 1;
@@ -5598,6 +5599,56 @@ message MetricsSnapdcRegimeDurationNanos {
   uint64 backpressure_sleeping = 10;
 }
 
+// Duration of one write of the account write buffer to the accounts database file
+message MetricsSnapinDiskWriteDurationNanos {
+  // [0, 100000) nanos
+  uint64 b0 = 1;
+  // [100000, 193070) nanos
+  uint64 b1 = 2;
+  // [193070, 372760) nanos
+  uint64 b2 = 3;
+  // [372760, 719687) nanos
+  uint64 b3 = 4;
+  // [719687, 1389498) nanos
+  uint64 b4 = 5;
+  // [1389498, 2682700) nanos
+  uint64 b5 = 6;
+  // [2682700, 5179482) nanos
+  uint64 b6 = 7;
+  // [5179482, 10000012) nanos
+  uint64 b7 = 8;
+  // [10000012, 19306997) nanos
+  uint64 b8 = 9;
+  // [19306997, 37275969) nanos
+  uint64 b9 = 10;
+  // [37275969, 71968616) nanos
+  uint64 b10 = 11;
+  // [71968616, 138949620) nanos
+  uint64 b11 = 12;
+  // [138949620, 268269670) nanos
+  uint64 b12 = 13;
+  // [268269670, 517947555) nanos
+  uint64 b13 = 14;
+  // [517947555, 1000000000) nanos
+  uint64 b14 = 15;
+  // [1000000000, inf) nanos
+  uint64 b15 = 16;
+  // Sum of samples (nanos)
+  uint64 sum = 17;
+}
+
+// Time this tile spent flushing the account write buffer, by phase; subset of the tile's Busy regime
+message MetricsSnapinFlushRegimeDurationNanos {
+  // Reserving space in the accounts database file, including partition growth
+  uint64 disk_reserve = 1;
+  // Writing the account write buffer to the accounts database file
+  uint64 disk_write = 2;
+  // Inserting written accounts into the accounts database index
+  uint64 index_insert = 3;
+  // Updating stake delegations
+  uint64 stake_delegation = 4;
+}
+
 // Accounts this tile processed in the current load, by result (Ignored accounts are not inserted); sum across tiles, rewinds on retry
 message MetricsSnapinAccountProgress {
   // New account inserted
@@ -7316,6 +7367,22 @@ message MetricsGuiDbForcedEvictWriteCompleted {
   uint64 fec_events = 15;
   // fec_event_archive
   uint64 fec_event_archive = 16;
+  // replay_slot_state
+  uint64 replay_slot_state = 17;
+  // timeline_tile_state_day
+  uint64 timeline_tile_state_day = 18;
+  // votes
+  uint64 votes = 19;
+  // vote_events
+  uint64 vote_events = 20;
+  // replay_lthash
+  uint64 replay_lthash = 21;
+  // replay_txn_batch
+  uint64 replay_txn_batch = 22;
+  // replay_lthash_batch
+  uint64 replay_lthash_batch = 23;
+  // vote_batch
+  uint64 vote_batch = 24;
 }
 
 // Records dropped because the database was full (MAP_FULL) or the KV index budget was exhausted (RING_FULL), by database
@@ -7352,6 +7419,22 @@ message MetricsGuiDbRecordDropped {
   uint64 fec_events = 15;
   // fec_event_archive
   uint64 fec_event_archive = 16;
+  // replay_slot_state
+  uint64 replay_slot_state = 17;
+  // timeline_tile_state_day
+  uint64 timeline_tile_state_day = 18;
+  // votes
+  uint64 votes = 19;
+  // vote_events
+  uint64 vote_events = 20;
+  // replay_lthash
+  uint64 replay_lthash = 21;
+  // replay_txn_batch
+  uint64 replay_txn_batch = 22;
+  // replay_lthash_batch
+  uint64 replay_lthash_batch = 23;
+  // vote_batch
+  uint64 vote_batch = 24;
 }
 
 // Regions returned to the free list, by database
@@ -7388,6 +7471,22 @@ message MetricsGuiDbRegionReleased {
   uint64 fec_events = 15;
   // fec_event_archive
   uint64 fec_event_archive = 16;
+  // replay_slot_state
+  uint64 replay_slot_state = 17;
+  // timeline_tile_state_day
+  uint64 timeline_tile_state_day = 18;
+  // votes
+  uint64 votes = 19;
+  // vote_events
+  uint64 vote_events = 20;
+  // replay_lthash
+  uint64 replay_lthash = 21;
+  // replay_txn_batch
+  uint64 replay_txn_batch = 22;
+  // replay_lthash_batch
+  uint64 replay_lthash_batch = 23;
+  // vote_batch
+  uint64 vote_batch = 24;
 }
 
 // Regions claimed from the free list, by database
@@ -7424,6 +7523,22 @@ message MetricsGuiDbRegionClaimed {
   uint64 fec_events = 15;
   // fec_event_archive
   uint64 fec_event_archive = 16;
+  // replay_slot_state
+  uint64 replay_slot_state = 17;
+  // timeline_tile_state_day
+  uint64 timeline_tile_state_day = 18;
+  // votes
+  uint64 votes = 19;
+  // vote_events
+  uint64 vote_events = 20;
+  // replay_lthash
+  uint64 replay_lthash = 21;
+  // replay_txn_batch
+  uint64 replay_txn_batch = 22;
+  // replay_lthash_batch
+  uint64 replay_lthash_batch = 23;
+  // vote_batch
+  uint64 vote_batch = 24;
 }
 
 // Eviction passes that removed at least one record, by database
@@ -7460,6 +7575,22 @@ message MetricsGuiDbEvictionPassCompleted {
   uint64 fec_events = 15;
   // fec_event_archive
   uint64 fec_event_archive = 16;
+  // replay_slot_state
+  uint64 replay_slot_state = 17;
+  // timeline_tile_state_day
+  uint64 timeline_tile_state_day = 18;
+  // votes
+  uint64 votes = 19;
+  // vote_events
+  uint64 vote_events = 20;
+  // replay_lthash
+  uint64 replay_lthash = 21;
+  // replay_txn_batch
+  uint64 replay_txn_batch = 22;
+  // replay_lthash_batch
+  uint64 replay_lthash_batch = 23;
+  // vote_batch
+  uint64 vote_batch = 24;
 }
 
 // Records evicted from the database, by database
@@ -7496,6 +7627,22 @@ message MetricsGuiDbRecordEvicted {
   uint64 fec_events = 15;
   // fec_event_archive
   uint64 fec_event_archive = 16;
+  // replay_slot_state
+  uint64 replay_slot_state = 17;
+  // timeline_tile_state_day
+  uint64 timeline_tile_state_day = 18;
+  // votes
+  uint64 votes = 19;
+  // vote_events
+  uint64 vote_events = 20;
+  // replay_lthash
+  uint64 replay_lthash = 21;
+  // replay_txn_batch
+  uint64 replay_txn_batch = 22;
+  // replay_lthash_batch
+  uint64 replay_lthash_batch = 23;
+  // vote_batch
+  uint64 vote_batch = 24;
 }
 
 // Time-series records returned by scans, by database
@@ -7532,6 +7679,22 @@ message MetricsGuiDbTimeSeriesRecordRead {
   uint64 fec_events = 15;
   // fec_event_archive
   uint64 fec_event_archive = 16;
+  // replay_slot_state
+  uint64 replay_slot_state = 17;
+  // timeline_tile_state_day
+  uint64 timeline_tile_state_day = 18;
+  // votes
+  uint64 votes = 19;
+  // vote_events
+  uint64 vote_events = 20;
+  // replay_lthash
+  uint64 replay_lthash = 21;
+  // replay_txn_batch
+  uint64 replay_txn_batch = 22;
+  // replay_lthash_batch
+  uint64 replay_lthash_batch = 23;
+  // vote_batch
+  uint64 vote_batch = 24;
 }
 
 // Time-series scans, by database
@@ -7568,6 +7731,22 @@ message MetricsGuiDbTimeSeriesScanned {
   uint64 fec_events = 15;
   // fec_event_archive
   uint64 fec_event_archive = 16;
+  // replay_slot_state
+  uint64 replay_slot_state = 17;
+  // timeline_tile_state_day
+  uint64 timeline_tile_state_day = 18;
+  // votes
+  uint64 votes = 19;
+  // vote_events
+  uint64 vote_events = 20;
+  // replay_lthash
+  uint64 replay_lthash = 21;
+  // replay_txn_batch
+  uint64 replay_txn_batch = 22;
+  // replay_lthash_batch
+  uint64 replay_lthash_batch = 23;
+  // vote_batch
+  uint64 vote_batch = 24;
 }
 
 // Time-series records appended, by database
@@ -7604,6 +7783,22 @@ message MetricsGuiDbTimeSeriesRecordAppended {
   uint64 fec_events = 15;
   // fec_event_archive
   uint64 fec_event_archive = 16;
+  // replay_slot_state
+  uint64 replay_slot_state = 17;
+  // timeline_tile_state_day
+  uint64 timeline_tile_state_day = 18;
+  // votes
+  uint64 votes = 19;
+  // vote_events
+  uint64 vote_events = 20;
+  // replay_lthash
+  uint64 replay_lthash = 21;
+  // replay_txn_batch
+  uint64 replay_txn_batch = 22;
+  // replay_lthash_batch
+  uint64 replay_lthash_batch = 23;
+  // vote_batch
+  uint64 vote_batch = 24;
 }
 
 // Key-value lookups (kv_get, kv_get_any, kv_iter_begin), by database
@@ -7640,6 +7835,22 @@ message MetricsGuiDbKvQueried {
   uint64 fec_events = 15;
   // fec_event_archive
   uint64 fec_event_archive = 16;
+  // replay_slot_state
+  uint64 replay_slot_state = 17;
+  // timeline_tile_state_day
+  uint64 timeline_tile_state_day = 18;
+  // votes
+  uint64 votes = 19;
+  // vote_events
+  uint64 vote_events = 20;
+  // replay_lthash
+  uint64 replay_lthash = 21;
+  // replay_txn_batch
+  uint64 replay_txn_batch = 22;
+  // replay_lthash_batch
+  uint64 replay_lthash_batch = 23;
+  // vote_batch
+  uint64 vote_batch = 24;
 }
 
 // Record capacity of regions owned by each database ring; grows on demand
@@ -7676,6 +7887,22 @@ message MetricsGuiDbRecordAllocated {
   uint64 fec_events = 15;
   // fec_event_archive
   uint64 fec_event_archive = 16;
+  // replay_slot_state
+  uint64 replay_slot_state = 17;
+  // timeline_tile_state_day
+  uint64 timeline_tile_state_day = 18;
+  // votes
+  uint64 votes = 19;
+  // vote_events
+  uint64 vote_events = 20;
+  // replay_lthash
+  uint64 replay_lthash = 21;
+  // replay_txn_batch
+  uint64 replay_txn_batch = 22;
+  // replay_lthash_batch
+  uint64 replay_lthash_batch = 23;
+  // vote_batch
+  uint64 vote_batch = 24;
 }
 
 // Records present in the store ring
@@ -7712,6 +7939,22 @@ message MetricsGuiDbRecordUsed {
   uint64 fec_events = 15;
   // fec_event_archive
   uint64 fec_event_archive = 16;
+  // replay_slot_state
+  uint64 replay_slot_state = 17;
+  // timeline_tile_state_day
+  uint64 timeline_tile_state_day = 18;
+  // votes
+  uint64 votes = 19;
+  // vote_events
+  uint64 vote_events = 20;
+  // replay_lthash
+  uint64 replay_lthash = 21;
+  // replay_txn_batch
+  uint64 replay_txn_batch = 22;
+  // replay_lthash_batch
+  uint64 replay_lthash_batch = 23;
+  // vote_batch
+  uint64 vote_batch = 24;
 }
 
 // Bytes of regions owned by each database ring; grows on demand
@@ -7748,6 +7991,22 @@ message MetricsGuiDbAllocatedBytes {
   uint64 fec_events = 15;
   // fec_event_archive
   uint64 fec_event_archive = 16;
+  // replay_slot_state
+  uint64 replay_slot_state = 17;
+  // timeline_tile_state_day
+  uint64 timeline_tile_state_day = 18;
+  // votes
+  uint64 votes = 19;
+  // vote_events
+  uint64 vote_events = 20;
+  // replay_lthash
+  uint64 replay_lthash = 21;
+  // replay_txn_batch
+  uint64 replay_txn_batch = 22;
+  // replay_lthash_batch
+  uint64 replay_lthash_batch = 23;
+  // vote_batch
+  uint64 vote_batch = 24;
 }
 
 // Bytes occupied by records present in the store ring
@@ -7784,6 +8043,22 @@ message MetricsGuiDbUsedBytes {
   uint64 fec_events = 15;
   // fec_event_archive
   uint64 fec_event_archive = 16;
+  // replay_slot_state
+  uint64 replay_slot_state = 17;
+  // timeline_tile_state_day
+  uint64 timeline_tile_state_day = 18;
+  // votes
+  uint64 votes = 19;
+  // vote_events
+  uint64 vote_events = 20;
+  // replay_lthash
+  uint64 replay_lthash = 21;
+  // replay_txn_batch
+  uint64 replay_txn_batch = 22;
+  // replay_lthash_batch
+  uint64 replay_lthash_batch = 23;
+  // vote_batch
+  uint64 vote_batch = 24;
 }
 
 // Times the tile tried to park while idle (efficient mode), by result
@@ -7882,6 +8157,44 @@ message MetricsEventRegimeDurationNanos {
   uint64 backpressure_sleeping = 10;
 }
 
+// Duration of one write to the snapshot file
+message MetricsSnapmkDiskWriteDurationNanos {
+  // [0, 10000) nanos
+  uint64 b0 = 1;
+  // [10000, 26827) nanos
+  uint64 b1 = 2;
+  // [26827, 71969) nanos
+  uint64 b2 = 3;
+  // [71969, 193071) nanos
+  uint64 b3 = 4;
+  // [193071, 517950) nanos
+  uint64 b4 = 5;
+  // [517950, 1389502) nanos
+  uint64 b5 = 6;
+  // [1389502, 3727609) nanos
+  uint64 b6 = 7;
+  // [3727609, 10000036) nanos
+  uint64 b7 = 8;
+  // [10000036, 26827041) nanos
+  uint64 b8 = 9;
+  // [26827041, 71968753) nanos
+  uint64 b9 = 10;
+  // [71968753, 193070171) nanos
+  uint64 b10 = 11;
+  // [193070171, 517948269) nanos
+  uint64 b11 = 12;
+  // [517948269, 1389496927) nanos
+  uint64 b12 = 13;
+  // [1389496927, 3727595642) nanos
+  uint64 b13 = 14;
+  // [3727595642, 10000000000) nanos
+  uint64 b14 = 15;
+  // [10000000000, inf) nanos
+  uint64 b15 = 16;
+  // Sum of samples (nanos)
+  uint64 sum = 17;
+}
+
 // Slot of the most recently finished snapshot creation, by snapshot type, 0 if none since boot
 message MetricsSnapmkLastFinishedSlot {
   // Full snapshot
@@ -7962,6 +8275,44 @@ message MetricsSnapmkRegimeDurationNanos {
   uint64 backpressure_sleeping = 10;
 }
 
+// Duration of one write to the snapshot file
+message MetricsSnapzpDiskWriteDurationNanos {
+  // [0, 10000) nanos
+  uint64 b0 = 1;
+  // [10000, 26827) nanos
+  uint64 b1 = 2;
+  // [26827, 71969) nanos
+  uint64 b2 = 3;
+  // [71969, 193071) nanos
+  uint64 b3 = 4;
+  // [193071, 517950) nanos
+  uint64 b4 = 5;
+  // [517950, 1389502) nanos
+  uint64 b5 = 6;
+  // [1389502, 3727609) nanos
+  uint64 b6 = 7;
+  // [3727609, 10000036) nanos
+  uint64 b7 = 8;
+  // [10000036, 26827041) nanos
+  uint64 b8 = 9;
+  // [26827041, 71968753) nanos
+  uint64 b9 = 10;
+  // [71968753, 193070171) nanos
+  uint64 b10 = 11;
+  // [193070171, 517948269) nanos
+  uint64 b11 = 12;
+  // [517948269, 1389496927) nanos
+  uint64 b12 = 13;
+  // [1389496927, 3727595642) nanos
+  uint64 b13 = 14;
+  // [3727595642, 10000000000) nanos
+  uint64 b14 = 15;
+  // [10000000000, inf) nanos
+  uint64 b15 = 16;
+  // Sum of samples (nanos)
+  uint64 sum = 17;
+}
+
 // Times the tile tried to park while idle (efficient mode), by result
 message MetricsSnapzpParkAttempted {
   // Woken by a doorbell ring
@@ -8010,6 +8361,44 @@ message MetricsSnapzpRegimeDurationNanos {
   uint64 backpressure_sleeping = 10;
 }
 
+// Duration of one read from the account database file
+message MetricsSnaprdDiskReadDurationNanos {
+  // [0, 10000) nanos
+  uint64 b0 = 1;
+  // [10000, 26827) nanos
+  uint64 b1 = 2;
+  // [26827, 71969) nanos
+  uint64 b2 = 3;
+  // [71969, 193071) nanos
+  uint64 b3 = 4;
+  // [193071, 517950) nanos
+  uint64 b4 = 5;
+  // [517950, 1389502) nanos
+  uint64 b5 = 6;
+  // [1389502, 3727609) nanos
+  uint64 b6 = 7;
+  // [3727609, 10000036) nanos
+  uint64 b7 = 8;
+  // [10000036, 26827041) nanos
+  uint64 b8 = 9;
+  // [26827041, 71968753) nanos
+  uint64 b9 = 10;
+  // [71968753, 193070171) nanos
+  uint64 b10 = 11;
+  // [193070171, 517948269) nanos
+  uint64 b11 = 12;
+  // [517948269, 1389496927) nanos
+  uint64 b12 = 13;
+  // [1389496927, 3727595642) nanos
+  uint64 b13 = 14;
+  // [3727595642, 10000000000) nanos
+  uint64 b14 = 15;
+  // [10000000000, inf) nanos
+  uint64 b15 = 16;
+  // Sum of samples (nanos)
+  uint64 sum = 17;
+}
+
 // Times the tile tried to park while idle (efficient mode), by result
 message MetricsSnaprdParkAttempted {
   // Woken by a doorbell ring
@@ -8056,6 +8445,44 @@ message MetricsSnaprdRegimeDurationNanos {
   uint64 caught_up_sleeping = 9;
   // Backpressure + Sleeping
   uint64 backpressure_sleeping = 10;
+}
+
+// Duration of one read from a snapshot file, from queueing the read until the tile sees it complete
+message MetricsSnapsvDiskReadDurationNanos {
+  // [0, 10000) nanos
+  uint64 b0 = 1;
+  // [10000, 26827) nanos
+  uint64 b1 = 2;
+  // [26827, 71969) nanos
+  uint64 b2 = 3;
+  // [71969, 193071) nanos
+  uint64 b3 = 4;
+  // [193071, 517950) nanos
+  uint64 b4 = 5;
+  // [517950, 1389502) nanos
+  uint64 b5 = 6;
+  // [1389502, 3727609) nanos
+  uint64 b6 = 7;
+  // [3727609, 10000036) nanos
+  uint64 b7 = 8;
+  // [10000036, 26827041) nanos
+  uint64 b8 = 9;
+  // [26827041, 71968753) nanos
+  uint64 b9 = 10;
+  // [71968753, 193070171) nanos
+  uint64 b10 = 11;
+  // [193070171, 517948269) nanos
+  uint64 b11 = 12;
+  // [517948269, 1389496927) nanos
+  uint64 b12 = 13;
+  // [1389496927, 3727595642) nanos
+  uint64 b13 = 14;
+  // [3727595642, 10000000000) nanos
+  uint64 b14 = 15;
+  // [10000000000, inf) nanos
+  uint64 b15 = 16;
+  // Sum of samples (nanos)
+  uint64 sum = 17;
 }
 
 // Snapshot files currently available for download
@@ -10552,14 +10979,14 @@ message MetricsShred {
   MetricsShredAddShredDurationNanos add_shred_duration_nanos = 31;
   // Duration of synchronously spilling one FEC payload to the store
   MetricsShredStoreFecSyncSpillDurationNanos store_fec_sync_spill_duration_nanos = 32;
-  // Shreds assigned to this tile that passed the initial parse and chained check, by processing result, plus received frags that failed the initial parse; InitialRejected and FecFatalRejected are subsets of Rejected
+  // Shreds assigned to this tile that passed the initial parse, by processing result, plus received frags that failed the initial parse; InitialRejected and FecFatalRejected are subsets of Rejected
   MetricsShredProcessed processed = 33;
   // Incomplete FEC sets evicted from the resolver to make room for new ones
   uint64 fec_incomplete_evicted = 34;
   // Shreds rejected before any resources were allocated for the FEC set
   uint64 initial_rejected = 35;
   // Shreds rejected because they're not chained merkle shreds
-  uint64 unchained_rejected = 36;
+  uint64 unchained_rejected = 36 [deprecated = true];
   // FEC sets rejected for reasons that cause the whole FEC set to become invalid
   uint64 fec_fatal_rejected = 37;
   // Shreds that looked like repair responses but had an incorrect nonce
@@ -10680,6 +11107,10 @@ message MetricsAccdb {
   uint64 progcache_preevicted_bytes = 47;
   // Program cache slots reclaimed by the background preevict pass, by size class
   MetricsAccdbProgcachePreevicted progcache_preevicted = 48;
+  // Fork list chunks in use
+  uint64 chunk_used = 49;
+  // Fork list chunks the pool can hold
+  uint64 chunk_capacity = 50;
 }
 
 // Metrics of one replay tile instance, one row per sweep
@@ -11795,6 +12226,10 @@ message MetricsSnapin {
   uint64 account_processed = 29;
   // Account batches processed across all snapshots
   uint64 account_batch_processed = 30;
+  // Time this tile spent flushing the account write buffer, by phase; subset of the tile's Busy regime
+  MetricsSnapinFlushRegimeDurationNanos flush_regime_duration_nanos = 31;
+  // Duration of one write of the account write buffer to the accounts database file
+  MetricsSnapinDiskWriteDurationNanos disk_write_duration_nanos = 32;
 }
 
 // Metrics of one metric tile instance, one row per sweep
@@ -12955,6 +13390,8 @@ message MetricsSnapmk {
   uint64 incremental_account_capacity = 39;
   // Logical bytes allocated across managed snapshot files, including partial and retained files
   uint64 disk_allocated_bytes = 40;
+  // Duration of one write to the snapshot file
+  MetricsSnapmkDiskWriteDurationNanos disk_write_duration_nanos = 41;
 }
 
 // Metrics of one snapzp tile instance, one row per sweep
@@ -13019,6 +13456,8 @@ message MetricsSnapzp {
   uint64 compress_duration_nanos = 29;
   // Cached account reads torn by eviction, handed back to snapmk to un-claim
   uint64 cache_read_torn = 30;
+  // Duration of one write to the snapshot file
+  MetricsSnapzpDiskWriteDurationNanos disk_write_duration_nanos = 31;
 }
 
 // Metrics of one snaprd tile instance, one row per sweep
@@ -13079,6 +13518,8 @@ message MetricsSnaprd {
   uint64 export_expected_bytes = 27;
   // Cumulative time blocked on I/O
   uint64 io_blocked_duration_nanos = 28;
+  // Duration of one read from the account database file
+  MetricsSnaprdDiskReadDurationNanos disk_read_duration_nanos = 29;
 }
 
 // Metrics of one snapsv tile instance, one row per sweep
@@ -13141,6 +13582,10 @@ message MetricsSnapsv {
   uint64 http_rx_bytes = 28;
   // Bytes sent in responses from the snapshot service
   uint64 http_tx_bytes = 29;
+  // Bytes read from snapshot files to serve requests
+  uint64 disk_read_bytes = 30;
+  // Duration of one read from a snapshot file, from queueing the read until the tile sees it complete
+  MetricsSnapsvDiskReadDurationNanos disk_read_duration_nanos = 31;
 }
 
 // Input link metrics of one consumer tile instance, one row per link per sweep

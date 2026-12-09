@@ -12,6 +12,7 @@
 #define FD_VOTOR_SIG_REWARD       (3)
 #define FD_VOTOR_SIG_QUORUM       (4)
 #define FD_VOTOR_SIG_PARENT_READY (5)
+#define FD_VOTOR_SIG_SKIP_TIMEOUT (6)
 
 #define FD_VOTOR_NET_BURST (2UL*(1UL+FD_QUIC_TLS_HS_DATA_CNT+3UL)) /* 1 ACK + 1 TLS + 3 1-RTT pkts * 2 for both client and server. EXCLUDES DATAGRAMS. */
 
@@ -117,6 +118,11 @@ struct fd_votor_parent_ready {
 };
 typedef struct fd_votor_parent_ready fd_votor_parent_ready_t;
 
+struct fd_votor_skip_timeout {
+  ulong slot;
+};
+typedef struct fd_votor_skip_timeout fd_votor_skip_timeout_t;
+
 union fd_votor_msg {
   fd_votor_certed_t       certed;
   fd_votor_repair_t       repair;
@@ -124,6 +130,7 @@ union fd_votor_msg {
   fd_votor_reward_t       reward;
   fd_votor_quorum_t       quorum;
   fd_votor_parent_ready_t parent_ready;
+  fd_votor_skip_timeout_t skip_timeout;
 };
 typedef union fd_votor_msg fd_votor_msg_t;
 
@@ -169,6 +176,36 @@ struct fd_votor_adopt_result {
   ulong vote_bound; /* we cast no vote at or below this slot, ULONG_MAX when there is none */
 };
 typedef struct fd_votor_adopt_result fd_votor_adopt_result_t;
+
+/* Each votor_gui frag is a packed array of 1 to FD_VOTOR_GUI_REC_MAX
+   fd_votor_gui_rec_t (sz is a multiple of sizeof(fd_votor_gui_rec_t),
+   sig is unused), flushed once full or FD_VOTOR_GUI_FLUSH_NS after the
+   oldest record.
+
+   VOTE      vote accepted into the pool (first per voter per kind, or
+             per block hash for notar-fallback; later BLS rejections
+             are not subtracted)
+   VOTE_CAST own vote broadcast
+   VOTE_ACK  reward leader ACK for own vote */
+
+#define FD_VOTOR_GUI_REC_KIND_VOTE      (0)
+#define FD_VOTOR_GUI_REC_KIND_VOTE_CAST (1)
+#define FD_VOTOR_GUI_REC_KIND_VOTE_ACK  (2)
+
+struct fd_votor_gui_rec {
+  ulong  slot;
+  long   ts_ns;       /* fd_log_wallclock domain */
+  ulong  stake;       /* voter's stake (ours for CAST/ACK) */
+  ulong  total_stake; /* of the slot's epoch */
+  ushort rank;        /* voter's rank (ours for CAST/ACK) */
+  uchar  kind;        /* FD_VOTOR_GUI_REC_KIND_* */
+  uchar  sub;         /* FD_VOTE_KIND_* */
+};
+typedef struct fd_votor_gui_rec fd_votor_gui_rec_t;
+
+#define FD_VOTOR_GUI_REC_MAX  (102UL)
+#define FD_VOTOR_GUI_MTU      (FD_VOTOR_GUI_REC_MAX*sizeof(fd_votor_gui_rec_t))
+#define FD_VOTOR_GUI_FLUSH_NS (10L*1000L*1000L)
 
 extern fd_topo_run_tile_t fd_tile_votor;
 

@@ -7,7 +7,7 @@
 #include "../../util/archive/fd_tar.h"
 
 /* tango frag type in fd_frag_meta_t::ctl::orig
-   Used by links snapmk_zp, snaprd_mk. */
+   Used by links snapmk_zp, snaprd_out. */
 #define FD_BACKUP_ORIG_START          1  /* mk->zp: start compressing */
 #define FD_BACKUP_ORIG_ACC_CACHE      2  /* mk->zp: pointers to cached account */
 #define FD_BACKUP_ORIG_ACC_DISK       3  /* mk->zp: disk offset to cold account */
@@ -37,11 +37,9 @@
 FD_STATIC_ASSERT( FD_BACKUP_ZSTD_LEVEL<=3 || FD_BACKUP_ZSTD_LEVEL>=16, zstd_level );
 
 /* FD_SNAP_MAX bounds the number of managed snapshot files
-   (max_full_snapshots_to_keep+max_incremental_snapshots_to_keep, plus
-   up to two scratch slots for a snapshot class that is downloaded but
-   not retained). */
+   (max_full_snapshots_to_keep+max_incremental_snapshots_to_keep). */
 
-#define FD_SNAP_MAX (2U*(uint)FD_SSARCHIVE_MAX_ENTRIES+2U)
+#define FD_SNAP_MAX (2U*(uint)FD_SSARCHIVE_MAX_ENTRIES)
 
 /* Well-known snapshot file descriptors
 

@@ -440,11 +440,6 @@ run_input( test_input_t const * input,
     calldests = fd_sbpf_calldests_join( fd_sbpf_calldests_new( calldests_mem, text_cnt ) );
   }
 
-  fd_sbpf_syscalls_t * syscalls =
-      fd_sbpf_syscalls_join(
-      fd_sbpf_syscalls_new(
-      aligned_alloc( fd_sbpf_syscalls_align(), fd_sbpf_syscalls_footprint() ) ) );
-
   int vm_ok = !!fd_vm_init(
       /* vm                                     */ vm,
       /* instr_ctx                              */ NULL,
@@ -459,16 +454,12 @@ run_input( test_input_t const * input,
       /* entry_pc                               */ 0UL,
       /* calldests                              */ calldests,
       /* sbpf_version                           */ sbpf_version,
-      /* syscalls                               */ syscalls,
       /* trace                                  */ NULL,
       /* sha                                    */ NULL,
       /* mem_regions                            */ input_region,
       /* mem_regions_cnt                        */ input->region_boundary_cnt ? input->region_boundary_cnt : 1,
       /* mem_regions_accs                       */ NULL,
       /* is_deprecated                          */ 0,
-      /* direct mapping                         */ 0,
-      /* syscall_parameter_address_restrictions */ 0,
-      /* virtual_address_space_adjustments      */ 0,
       /* dump_syscall_to_pb                     */ 0,
       /* reg                                    */ (ulong[ FD_VM_REG_CNT ]){ 0 }
   );
@@ -481,7 +472,6 @@ run_input( test_input_t const * input,
   run_input2( out, vm, force_exec );
 
   /* Clean up */
-  free( fd_sbpf_syscalls_delete ( fd_sbpf_syscalls_leave ( syscalls  ) ) );
   if( calldests ) free( fd_sbpf_calldests_delete( fd_sbpf_calldests_leave( calldests ) ) );
   else            free( calldests_mem );
   free( input_copy );

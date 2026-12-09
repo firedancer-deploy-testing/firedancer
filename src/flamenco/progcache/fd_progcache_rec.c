@@ -1,7 +1,7 @@
 #include "fd_progcache.h"
 #include "fd_progcache_clock.h"
 #include "../../util/racesan/fd_racesan_target.h"
-#include "../vm/fd_vm.h" /* fd_vm_syscall_register_slot, fd_vm_validate */
+#include "../vm/fd_vm.h" /* fd_vm_syscall_set, fd_vm_validate */
 
 /* A free record is always write-locked: fd_progcache_rec_release leaves it so
    and rec_init_inflight hands it to the acquirer read-locked, so a stale
@@ -212,12 +212,7 @@ fd_progcache_rec_load( fd_progcache_rec_t *            rec,
     prog->calldests = fd_sbpf_calldests_join( fd_sbpf_calldests_new( calldests_mem, elf_info->text_cnt ) );
   }
 
-  /* Loader requires syscall table */
-
-  fd_sbpf_syscalls_t _syscalls[ FD_SBPF_SYSCALLS_SLOT_CNT ];
-  fd_sbpf_syscalls_t * syscalls = fd_sbpf_syscalls_join( fd_sbpf_syscalls_new( _syscalls ) );
-  int syscalls_err = fd_vm_syscall_register_slot( syscalls, load_slot, features, /* is_deploy */ 0 );
-  if( FD_UNLIKELY( syscalls_err!=FD_VM_SUCCESS ) ) FD_LOG_CRIT(( "fd_vm_syscall_register_slot failed" ));
+  uint syscall_set = fd_vm_syscall_set( load_slot, features, /* is_deploy */ 0 );
 
   /* Run ELF loader.
 
@@ -231,7 +226,7 @@ fd_progcache_rec_load( fd_progcache_rec_t *            rec,
   void * load_scratch    = use_scratch ? scratch    : NULL;
   ulong  load_scratch_sz = use_scratch ? scratch_sz : 0UL;
 
-  if( FD_UNLIKELY( 0!=fd_sbpf_program_load( prog, progdata, progdata_sz, syscalls, config, load_scratch, load_scratch_sz ) ) ) {
+  if( FD_UNLIKELY( 0!=fd_sbpf_program_load( prog, progdata, progdata_sz, syscall_set, config, load_scratch, load_scratch_sz ) ) ) {
     return NULL;
   }
 
@@ -256,16 +251,12 @@ fd_progcache_rec_load( fd_progcache_rec_t *            rec,
                    prog->entry_pc,
                    prog->calldests,
                    elf_info->sbpf_version,
-                   syscalls,
                    NULL,
                    NULL,
                    NULL,
                    0U,
                    NULL,
                    0,
-                   FD_FEATURE_ACTIVE( load_slot, features, account_data_direct_mapping ),
-                   FD_FEATURE_ACTIVE( load_slot, features, syscall_parameter_address_restrictions ),
-                   FD_FEATURE_ACTIVE( load_slot, features, virtual_address_space_adjustments ),
                    0,
                    (ulong[ FD_VM_REG_CNT ]){ 0 } );
   if( FD_UNLIKELY( !vm ) ) FD_LOG_CRIT(( "fd_vm_init failed" ));

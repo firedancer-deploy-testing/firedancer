@@ -13,8 +13,8 @@
    It wakes on network events, timeouts, file I/O completions, and
    futex wakes (new tango messages).
 
-   Scheduling is event-driven (lazy).  Apart from the initial accept op,
-   every other op is triggered by a completion. */
+   Scheduling is event-driven (lazy).  Completions drive most I/O;
+   the heartbeat also submits shutdowns for idle connections. */
 
 #define _GNU_SOURCE
 #include "fd_snapsv_tile.h"
@@ -133,6 +133,7 @@ struct snapsv_conn {
   uint net_inflight:1;  /* tcp send pending completion */
   uint closing:1;       /* close once shovel operations drain? */
   uint shutdown:1;      /* idle sweep issued a socket shutdown? */
+  long disk_ts;         /* unix nanos when the file read was submitted */
 
   struct {
     ulong req_seq;  /* seq no of this HTTP request */
@@ -185,10 +186,11 @@ struct fd_snapsv {
   void *        ring_shmem;
 
   /* I/O buffers */
-  uchar * iobuf0;
-  uint *  iobuf_free;
-  uint    iobuf_free_cnt;
-  uint    iobuf_sz;
+  uchar *    iobuf0;
+  uint *     iobuf_free;
+  uint       iobuf_free_cnt;
+  uint       iobuf_sz;
+  fd_histf_t disk_read_hist[1];
 
   /* TCP sockets */
   int             listen_fd;
@@ -586,6 +588,8 @@ unprivileged_init( fd_topo_t const *      topo,
   for( ulong i=0UL; i<iobuf_cnt; i++ ) {
     iobuf_free[ i ] = (uint)iobuf_cnt-1U-(uint)i;
   }
+
+  fd_histf_join( fd_histf_new( ctx->disk_read_hist, FD_MHIST_MIN( SNAPSV, DISK_READ_DURATION_NANOS ), FD_MHIST_MAX( SNAPSV, DISK_READ_DURATION_NANOS ) ) );
 
   /* kick off main async op */
 
@@ -1107,6 +1111,7 @@ shovel( fd_snapsv_t *       ctx,
     snapsv_udata_t udata = { .op = UDATA_OP_SHOVEL_DISK, .conn_idx = conn_idx };
     sqe->user_data = udata.user_data;
     conn->disk_inflight = 1U;
+    conn->disk_ts       = now;
   }
 
   /* everything done */
@@ -1161,6 +1166,8 @@ shovel_comp_disk( fd_snapsv_t *       ctx,
 
   conn->snap.req_cur += (ulong)res;
   conn->rdbuf_len     = (uint)res;
+  FD_MCNT_INC( SNAPSV, DISK_READ_BYTES, (ulong)res );
+  fd_histf_sample( ctx->disk_read_hist, (ulong)fd_long_max( now-conn->disk_ts, 0L ) );
   shovel( ctx, stem, conn_idx, now );
 }
 
@@ -1475,6 +1482,7 @@ handle_write_hdr_comp( fd_snapsv_t *       ctx,
     return;
   }
   conn->res.sent += (uint)res;
+  FD_MCNT_INC( SNAPSV, HTTP_TX_BYTES, (ulong)res );
   if( FD_LIKELY( conn->res.sent < conn->res.len ) ) {
     prep_write_hdr( ctx, conn_idx );
     return;
@@ -2257,9 +2265,10 @@ during_housekeeping( fd_snapsv_t * ctx ) {
 
 static void
 metrics_write( fd_snapsv_t * ctx ) {
-  FD_MGAUGE_SET( SNAPSV, SNAPSHOT_AVAILABLE_FULL,         ctx->snap_cnt_full );
-  FD_MGAUGE_SET( SNAPSV, SNAPSHOT_AVAILABLE_INCREMENTAL,  ctx->snap_cnt_incr );
-  FD_MGAUGE_SET( SNAPSV, CONN_OPEN,                       ctx->conn_cnt      );
+  FD_MGAUGE_SET( SNAPSV, SNAPSHOT_AVAILABLE_FULL,        ctx->snap_cnt_full  );
+  FD_MGAUGE_SET( SNAPSV, SNAPSHOT_AVAILABLE_INCREMENTAL, ctx->snap_cnt_incr  );
+  FD_MGAUGE_SET( SNAPSV, CONN_OPEN,                      ctx->conn_cnt       );
+  FD_MHIST_COPY( SNAPSV, DISK_READ_DURATION_NANOS,       ctx->disk_read_hist );
 }
 
 /* snapsv uses a custom sleep with io_uring_enter and doesn't currently

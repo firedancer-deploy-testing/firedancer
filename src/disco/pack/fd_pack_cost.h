@@ -83,7 +83,7 @@ typedef struct fd_pack_builtin_prog_cost fd_pack_builtin_prog_cost_t;
    non-signers consume 32 bytes and use 300 CUs.  That's 10.6 CUs/byte
    and 9.4 CUs/byte, respectively, so in general, writable signers are
    more efficient and we want to add as many as we can, up to the
-   limits of 12 signatures and 64 accounts.
+   limits of 12 signatures and 96 accounts.
 
    Finally, with any bytes that remain, we can add them to one of the
    instruction datas for 0.25 CUs/byte.
@@ -100,19 +100,19 @@ typedef struct fd_pack_builtin_prog_cost fd_pack_builtin_prog_cost_t;
      Recent blockhash                32                        0
      instr cnt + acct addr cnt        2                        0
      12 signatures                  768                    8,640
-     64 writable pubkeys          2,048                   19,200
+     96 writable pubkeys          3,072                   28,800
      cu limit config value            4                1,400,000
      loaded data config value         4                   16,384
      secp256k1 precompile header      4                        0
      16 secp256k1 sigs              177                  107,040
-     remaining bytes              1,049                        0
-     instr data cost                  0                      306
+     remaining bytes                 25                        0
+     instr data cost                  0                       50
    + ---------------------------------------------------------------
-                                  4,096                1,551,570
+                                  4,096                1,560,914
 
    One of the main take-aways from this is that the cost of a
    transaction easily fits in a uint. */
-#define FD_PACK_MAX_TXN_COST (1551570UL)
+#define FD_PACK_MAX_TXN_COST (1560914UL)
 FD_STATIC_ASSERT( FD_PACK_MAX_TXN_COST < (ulong)UINT_MAX, fd_pack_max_cost );
 
 /* Every transaction has at least a fee payer, a writable signer. */
@@ -145,12 +145,11 @@ FD_STATIC_ASSERT( FD_PACK_MAX_TXN_COST < (ulong)UINT_MAX, fd_pack_max_cost );
    changes these limits, the upper bound should be the largest
    anticipated value while the lower bound should be the current active
    limit. */
-#define FD_PACK_MAX_COST_PER_BLOCK_LOWER_BOUND      (30000000UL)
-#define FD_PACK_MAX_WRITE_COST_PER_ACCT_LOWER_BOUND (12000000UL)
+#define FD_PACK_MAX_COST_PER_BLOCK_LOWER_BOUND      (50000000UL)
+#define FD_PACK_MAX_WRITE_COST_PER_ACCT_LOWER_BOUND (20000000UL)
 
-/* The 200ms slot params with raise_block_limits_to_100m (simd 0286,
-   simd 0525).  Clusters with a larger block cost limit are not
-   supported. */
+/* The 200ms slot params (simd 0286, simd 0525).  Clusters with a larger
+   block cost limit are not supported. */
 #define FD_PACK_MAX_COST_PER_BLOCK_UPPER_BOUND      ( 50000000UL)
 #define FD_PACK_MAX_WRITE_COST_PER_ACCT_UPPER_BOUND ( FD_PACK_MAX_COST_PER_BLOCK_UPPER_BOUND * 4UL / 10UL ) /* simd 0306 */
 
@@ -192,10 +191,9 @@ FD_STATIC_ASSERT( FD_MAX_TXN_PER_SLOT_CU==(FD_PACK_MAX_COST_PER_BLOCK_UPPER_BOUN
    If opt_allocated_data is non-null, on success it will contain a value
    that depends on FD_PACK_COST_USE_TRUE_ALLOC_BOUND (see above),
    relating to the amount of data (in bytes) this transaction can
-   allocate.  This value is in [0, 20MB].
+   allocate.  This value is in [0, 20 MiB].
 
-   On failure, returns 0 and does not modify the value pointed to by
-   opt_execution_cost, opt_fee, or opt_precompile_sig_cnt. */
+   On failure, returns 0 and leaves all optional outputs untouched. */
 static inline ulong
 fd_pack_compute_cost( fd_txn_t const * txn,
                       uchar    const * payload,
@@ -283,7 +281,7 @@ fd_pack_compute_cost( fd_txn_t const * txn,
        overestimated at 10kB per account, which is fine.
 
        Note: This complexity here is pretty gross, but we need a better
-       bound for allocated_data than 20MB, and this seems to be the best
+       bound for allocated_data than 20 MiB, and this seems to be the best
        way. */
 #define MAX_ALLOC (20UL*1024UL*1024UL) /* mostly to prevent attacker-induced overflow */
 #define DEFAULT_ALLOC (10UL*1024UL)    /* == MAX_PERMITTED_DATA_INCREASE */
@@ -380,7 +378,7 @@ fd_pack_compute_cost( fd_txn_t const * txn,
   if( FD_UNLIKELY( precompile_sig_cnt>16UL ) ) return 0UL;
 
   /* E.g. a transaction can alloc a 10MB account, close it, and repeat
-     many times.  According to the spec, this would count as a 20MB
+     many times.  According to the spec, this would count as a 20 MiB
      allocation. See
      https://github.com/anza-xyz/agave/blob/2a61a3ecd417b0515c0b2f322d0128394f20626b/cost-model/src/cost_model.rs#L317-L318
    */

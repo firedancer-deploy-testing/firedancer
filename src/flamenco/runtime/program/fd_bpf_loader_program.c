@@ -97,50 +97,23 @@ calculate_heap_cost( ulong heap_size, ulong heap_cost ) {
   #undef KIBIBYTE_MUL_PAGES_SUB_1
 }
 
-struct fd_bpf_deploy_scratch {
-  uchar rodata        [ FD_RUNTIME_ACC_SZ_MAX     ] __attribute__((aligned(FD_SBPF_PROG_RODATA_ALIGN)));
-  uchar sbpf_footprint[ FD_SBPF_PROGRAM_FOOTPRINT ] __attribute__((aligned(alignof(fd_sbpf_program_t))));
-  uchar programdata   [ FD_RUNTIME_ACC_SZ_MAX     ] __attribute__((aligned(FD_ACCOUNT_REC_ALIGN)));
-};
-typedef struct fd_bpf_deploy_scratch fd_bpf_deploy_scratch_t;
-
-FD_STATIC_ASSERT( sizeof (fd_bpf_deploy_scratch_t)<=BPF_LOADER_SERIALIZATION_FOOTPRINT, bpf_deploy_scratch_sz    );
-FD_STATIC_ASSERT( alignof(fd_bpf_deploy_scratch_t)<=FD_BPF_FRAMES_ALIGN,                bpf_deploy_scratch_align );
-
 static int
 deploy_program( fd_exec_instr_ctx_t *     instr_ctx,
                 uchar const *             programdata,
                 ulong                     programdata_size,
                 int                       disable_sbpf_v0_v1_v2_deployment,
                 fd_bpf_deploy_scratch_t * scratch ) {
-  int deploy_mode                            = 1;
-  int direct_mapping                         = FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, account_data_direct_mapping );
-  int syscall_parameter_address_restrictions = FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, syscall_parameter_address_restrictions );
-  int virtual_address_space_adjustments      = FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, virtual_address_space_adjustments );
+  int deploy_mode = 1;
 
-  uchar syscalls_mem[ FD_SBPF_SYSCALLS_FOOTPRINT ] __attribute__((aligned(FD_SBPF_SYSCALLS_ALIGN)));
-  fd_sbpf_syscalls_t * syscalls = fd_sbpf_syscalls_join( fd_sbpf_syscalls_new( syscalls_mem ) );
-  if( FD_UNLIKELY( !syscalls ) ) {
-    //TODO: full log including err
-    fd_log_collector_msg_literal( instr_ctx, "Failed to register syscalls" );
-    return FD_EXECUTOR_INSTR_ERR_PROGRAM_ENVIRONMENT_SETUP_FAILURE;
-  }
+  /* https://github.com/anza-xyz/agave/blob/v5.0.0-alpha.1/runtime/src/bank.rs#L2066-L2076 */
+  int   single_env  = FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, single_program_runtime_environment );
+  ulong deploy_env_slot = instr_ctx->bank->f.slot + (single_env ? 0UL : 1UL);
 
-  /* Agave uses the feature set from the next slot for deployment
-     verification (DELAY_VISIBILITY_SLOT_OFFSET = 1).  This matters at
-     epoch boundaries where features activate: a deployment at the last
-     slot of an epoch should see features that activate at the boundary.
-     https://github.com/anza-xyz/agave/blob/v3.1.8/runtime/src/bank.rs#L3280-L3295 */
-  ulong deploy_slot = instr_ctx->bank->f.slot+1UL;
-
-  fd_vm_syscall_register_slot( syscalls,
-                               deploy_slot,
-                               &instr_ctx->bank->f.features,
-                               1 );
+  uint syscall_set = fd_vm_syscall_set( deploy_env_slot, &instr_ctx->bank->f.features, 1 );
 
   /* Load executable */
   fd_sbpf_elf_info_t elf_info[ 1UL ];
-  fd_prog_versions_t versions = fd_prog_versions( &instr_ctx->bank->f.features, deploy_slot );
+  fd_prog_versions_t versions = fd_prog_versions( &instr_ctx->bank->f.features, deploy_env_slot );
 
   /* SIMD-0500: when active, restrict program deployment to SBPF v3+.
      Older SBPF versions remain executable.
@@ -165,7 +138,7 @@ deploy_program( fd_exec_instr_ctx_t *     instr_ctx,
   }
 
   /* Load program */
-  int err = fd_sbpf_program_load( prog, programdata, programdata_size, syscalls, &config, scratch->programdata, programdata_size );
+  int err = fd_sbpf_program_load( prog, programdata, programdata_size, syscall_set, &config, scratch->programdata, programdata_size );
   if( FD_UNLIKELY( err ) ) {
     return FD_EXECUTOR_INSTR_ERR_INVALID_ACC_DATA;
   }
@@ -188,16 +161,12 @@ deploy_program( fd_exec_instr_ctx_t *     instr_ctx,
     /* entry_pc                               */ prog->entry_pc,
     /* calldests                              */ prog->calldests,
     /* sbpf_version                           */ elf_info->sbpf_version,
-    /* syscalls                               */ syscalls,
     /* trace                                  */ NULL,
     /* sha                                    */ NULL,
     /* mem_regions                            */ NULL,
     /* mem_regions_cnt                        */ 0,
     /* mem_region_accs                        */ NULL,
     /* is_deprecated                          */ 0,
-    /* direct mapping                         */ direct_mapping,
-    /* syscall_parameter_address_restrictions */ syscall_parameter_address_restrictions,
-    /* virtual_address_space_adjustments      */ virtual_address_space_adjustments,
     /* dump_syscall_to_pb                     */ 0,
     /* reg                                    */ (ulong[ FD_VM_REG_CNT ]){ 0 } );
   if ( FD_UNLIKELY( vm == NULL ) ) {
@@ -218,13 +187,8 @@ fd_deploy_program( fd_exec_instr_ctx_t * instr_ctx,
                    uchar const *         programdata,
                    ulong                 programdata_size,
                    int                   disable_sbpf_v0_v1_v2_deployment ) {
-  /* The loader runs as a builtin, so its stack level holds no frame and
-     can borrow one under the same rules as fd_bpf_execute. */
-  fd_runtime_t * runtime = instr_ctx->runtime;
-  uchar *        frame   = fd_bpf_frames_acquire( runtime->bpf_frames, fd_progcache_spill_held( runtime->progcache ) );
-  int err = deploy_program( instr_ctx, programdata, programdata_size, disable_sbpf_v0_v1_v2_deployment, (fd_bpf_deploy_scratch_t *)frame );
-  fd_bpf_frames_release( runtime->bpf_frames, frame );
-  return err;
+  fd_bpf_deploy_scratch_t * scratch = fd_bpf_frames_deploy_scratch( instr_ctx->runtime->bpf_frames );
+  return deploy_program( instr_ctx, programdata, programdata_size, disable_sbpf_v0_v1_v2_deployment, scratch );
 }
 
 /* SIMD-0500 finalize gate: when the feature is active and the ELF
@@ -437,28 +401,12 @@ bpf_execute( fd_exec_instr_ctx_t *      instr_ctx,
 
   int err = FD_EXECUTOR_INSTR_SUCCESS;
 
-  uchar syscalls_mem[ FD_SBPF_SYSCALLS_FOOTPRINT ] __attribute__((aligned(FD_SBPF_SYSCALLS_ALIGN)));
-  fd_sbpf_syscalls_t * syscalls = fd_sbpf_syscalls_join( fd_sbpf_syscalls_new( syscalls_mem ) );
-  if( FD_UNLIKELY( !syscalls ) ) {
-    FD_LOG_CRIT(( "Unable to allocate syscalls" ));
-  }
-
-  /* TODO do we really need to re-do this on every instruction? */
-  fd_vm_syscall_register_slot( syscalls,
-                               instr_ctx->bank->f.slot,
-                               &instr_ctx->bank->f.features,
-                               0 );
-
   /* https://github.com/anza-xyz/agave/blob/574bae8fefc0ed256b55340b9d87b7689bcdf222/programs/bpf_loader/src/lib.rs#L1362-L1368 */
   ulong                   input_sz                                 = 0UL;
   ulong                   pre_lens[256];
   fd_vm_input_region_t    input_mem_regions[1000]; /* We can have a max of (3 * num accounts + 1) regions */
   fd_vm_acc_region_meta_t acc_region_metas[256];   /* instr acc idx to idx */
   uint                    input_mem_regions_cnt                    = 0U;
-  int                     direct_mapping                           = FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, account_data_direct_mapping );
-  int                     syscall_parameter_address_restrictions   = FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, syscall_parameter_address_restrictions );
-  int                     virtual_address_space_adjustments        = FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, virtual_address_space_adjustments );
-  int                     provide_instruction_data_offset_in_vm_r2 = FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, provide_instruction_data_offset_in_vm_r2 );
   int                     direct_account_pointers_in_program_input = FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, direct_account_pointers_in_program_input );
   int                     pass_input_metadata_in_vm_r3_r5          = FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, pass_input_metadata_in_vm_r3_r5 );
 
@@ -469,7 +417,7 @@ bpf_execute( fd_exec_instr_ctx_t *      instr_ctx,
   uchar * input = instr_ctx->runtime->bpf_loader_serialization.frame[ instr_ctx->runtime->instr.stack_sz-1UL ];
   err = fd_bpf_loader_input_serialize_parameters( instr_ctx, pre_lens,
                                                   input_mem_regions, &input_mem_regions_cnt,
-                                                  acc_region_metas, virtual_address_space_adjustments, direct_mapping,
+                                                  acc_region_metas,
                                                   direct_account_pointers_in_program_input, is_deprecated,
                                                   &instruction_data_offset,
                                                   &account_pointers_offset, &input_sz );
@@ -503,7 +451,7 @@ bpf_execute( fd_exec_instr_ctx_t *      instr_ctx,
   /* https://github.com/anza-xyz/agave/blob/v4.5/program-runtime/src/vm.rs#L323 */
   reg[1] = FD_VM_MEM_MAP_INPUT_REGION_START;
   /* https://github.com/anza-xyz/agave/blob/v3.1.1/programs/bpf_loader/src/lib.rs#L1525-L1528 */
-  reg[2] = provide_instruction_data_offset_in_vm_r2 ? instruction_data_offset : 0UL;
+  reg[2] = instruction_data_offset;
   /* https://github.com/anza-xyz/agave/blob/v4.5/program-runtime/src/vm.rs#L326-L343 */
   if( !is_deprecated && pass_input_metadata_in_vm_r3_r5 ) {
     if( FD_UNLIKELY( account_pointers_offset==ULONG_MAX ) ) {
@@ -532,16 +480,12 @@ bpf_execute( fd_exec_instr_ctx_t *      instr_ctx,
     /* entry_pc                               */ cache_entry->entry_pc,
     /* calldests                              */ fd_progcache_rec_calldests( cache_entry, progcache_wksp ),
     /* sbpf_version                           */ cache_entry->sbpf_version,
-    /* syscalls                               */ syscalls,
     /* trace                                  */ NULL,
     /* sha                                    */ sha,
     /* input_mem_regions                      */ input_mem_regions,
     /* input_mem_regions_cnt                  */ input_mem_regions_cnt,
     /* acc_region_metas                       */ acc_region_metas,
     /* is_deprecated                          */ is_deprecated,
-    /* direct_mapping                         */ direct_mapping,
-    /* syscall_parameter_address_restrictions */ syscall_parameter_address_restrictions,
-    /* virtual_address_space_adjustments      */ virtual_address_space_adjustments,
     /* dump_syscall_to_pb                     */ dump_syscall_to_pb,
     /* reg                                    */ reg );
   if( FD_UNLIKELY( !vm ) ) {
@@ -607,11 +551,10 @@ bpf_execute( fd_exec_instr_ctx_t *      instr_ctx,
       instr_ctx->txn_out->details.compute_budget.compute_meter = 0UL;
     }
 
-    /* With virtual_address_space_adjustments, remap load and store
-       access violations to more specific account errors.
+    /* Remap load and store access violations to more specific account
+       errors.
        https://github.com/anza-xyz/agave/blob/v3.0.4/programs/bpf_loader/src/lib.rs#L1556-L1618 */
-    if( FD_UNLIKELY( virtual_address_space_adjustments &&
-                     ( exec_err==FD_VM_ERR_EBPF_ACCESS_VIOLATION || instr_ctx->txn_out->err.exec_err==FD_VM_ERR_EBPF_ACCESS_VIOLATION ) &&
+    if( FD_UNLIKELY( ( exec_err==FD_VM_ERR_EBPF_ACCESS_VIOLATION || instr_ctx->txn_out->err.exec_err==FD_VM_ERR_EBPF_ACCESS_VIOLATION ) &&
                      vm->segv_vaddr!=ULONG_MAX ) ) {
 
       /* If the vaddr of the access violation falls within the bounds of a
@@ -706,7 +649,7 @@ bpf_execute( fd_exec_instr_ctx_t *      instr_ctx,
   }
 
   err = fd_bpf_loader_input_deserialize_parameters(
-    instr_ctx, pre_lens, input, input_sz, virtual_address_space_adjustments, direct_mapping, is_deprecated );
+    instr_ctx, pre_lens, input, input_sz, is_deprecated );
 
   long const regime3 = fd_tickcount();
   if( instr_ctx->instr->stack_height==1 ) {
@@ -824,18 +767,16 @@ common_extend_program( fd_exec_instr_ctx_t * instr_ctx,
   }
 
   /* https://github.com/anza-xyz/agave/blob/v4.1.0-beta.1/programs/bpf_loader/src/lib.rs#L861-L883 */
-  if( FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, loader_v3_minimum_extend_program_size ) ) {
-    ulong headroom = fd_ulong_sat_sub( MAX_PERMITTED_DATA_LENGTH, old_len );
-    if( FD_UNLIKELY( additional_bytes<MINIMUM_EXTEND_PROGRAM_BYTES && additional_bytes!=headroom ) ) {
-      /* Max msg_sz: 113 - (3+2) + (5+10) = 123 < 127 => we can use printf */
-      fd_log_collector_printf_dangerous_max_127(
-        instr_ctx,
-        "ExtendProgram requires a minimum of %lu additional bytes or to extend to maximum size, but only %u were requested",
-        MINIMUM_EXTEND_PROGRAM_BYTES,
-        additional_bytes
-      );
-      return FD_EXECUTOR_INSTR_ERR_INVALID_ARG;
-    }
+  ulong headroom = fd_ulong_sat_sub( MAX_PERMITTED_DATA_LENGTH, old_len );
+  if( FD_UNLIKELY( additional_bytes<MINIMUM_EXTEND_PROGRAM_BYTES && additional_bytes!=headroom ) ) {
+    /* Max msg_sz: 113 - (3+2) + (5+10) = 123 < 127 => we can use printf */
+    fd_log_collector_printf_dangerous_max_127(
+      instr_ctx,
+      "ExtendProgram requires a minimum of %lu additional bytes or to extend to maximum size, but only %u were requested",
+      MINIMUM_EXTEND_PROGRAM_BYTES,
+      additional_bytes
+    );
+    return FD_EXECUTOR_INSTR_ERR_INVALID_ARG;
   }
 
   /* https://github.com/anza-xyz/agave/blob/v2.3.1/programs/bpf_loader/src/lib.rs#L1434-L1437 */
@@ -1952,10 +1893,6 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
     /* https://github.com/anza-xyz/agave/blob/574bae8fefc0ed256b55340b9d87b7689bcdf222/programs/bpf_loader/src/lib.rs#L958-L1030 */
     case FD_BPF_INSTR_SET_AUTHORITY_CHECKED: {
       int err;
-      if( !FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, enable_bpf_loader_set_authority_checked_ix ) ) {
-        return FD_EXECUTOR_INSTR_ERR_INVALID_INSTR_DATA;
-      }
-
       if( FD_UNLIKELY( fd_exec_instr_ctx_check_num_insn_accounts( instr_ctx, 3U ) ) ) {
         return FD_EXECUTOR_INSTR_ERR_MISSING_ACC;
       }

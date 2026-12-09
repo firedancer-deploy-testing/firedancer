@@ -150,7 +150,7 @@ struct fd_topo_tile {
                                                           reading from the link.  The link must be marked as unreliable as it is not flow controlled. */
 
   ulong out_cnt;                                   /* The number of links that this tile writes to. */
-  ulong out_link_id[ FD_TOPO_MAX_TILE_OUT_LINKS ]; /* The link_id of each link that this tile writes to, indexed in [0, link_cnt). */
+  ulong out_link_id[ FD_TOPO_MAX_TILE_OUT_LINKS ]; /* The link_id of each link that this tile writes to, indexed in [0, out_cnt). */
 
   ulong event_link_id; /* If not ULONG_MAX, the link_id of a dedicated unreliable link to the event tile that this tile reports
                           telemetry events on via the thread-local fd_event_report_* macros.  This link is deliberately NOT part
@@ -228,6 +228,7 @@ struct fd_topo_tile {
       char  if_name[ 16 ];
       char  members[ 16 ][ 16 ];
       ulong member_cnt;
+      uint  vf_index;
       uint  rx_queue_size;
       uint  tx_queue_size;
 
@@ -516,7 +517,6 @@ struct fd_topo_tile {
       fd_hash_t wait_for_supermajority_with_bank_hash;
       ulong     wait_for_supermajority_at_slot;
       ushort expected_shred_version;
-      int    wait_for_vote_to_start_leader;
 
       ulong sched_depth;
       ulong max_live_slots;
@@ -541,6 +541,8 @@ struct fd_topo_tile {
       char  dump_proto_dir[ PATH_MAX ];
       int   dump_block_to_pb;
       int   report_runtime_diffs;
+
+      char  schedule_strategy[ 16 ];
 
       struct {
         int   enabled;
@@ -999,8 +1001,7 @@ fd_topo_find_tile_out_link( fd_topo_t const *      topo,
 }
 
 /* Find the id of the tile which is a producer for the given link.  If
-   no tile is a producer for the link, returns ULONG_MAX.  This should
-   not be possible for a well formed and validated topology.  */
+   no tile is a producer for the link, returns ULONG_MAX.  */
 FD_FN_PURE static inline ulong
 fd_topo_find_link_producer( fd_topo_t const *      topo,
                             fd_topo_link_t const * link ) {
@@ -1398,8 +1399,8 @@ FD_FN_PURE ulong
 fd_topo_normal_page_cnt( fd_topo_t const * topo );
 
 /* Prints a message describing the topology to an output stream.  If
-   stdout is true, will be written to stdout, otherwise will be written
-   as a NOTICE log message to the log file. */
+   stdout is true, writes the full description to stdout; otherwise
+   logs the summary at INFO. */
 void
 fd_topo_print_log( int         stdout,
                    fd_topo_t * topo );

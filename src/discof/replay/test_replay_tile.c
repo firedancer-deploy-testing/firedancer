@@ -120,6 +120,7 @@ int mock_sched_fec_ingest_fn( fd_sched_t * s, fd_sched_fec_t * f ) {
 }
 ulong mock_sched_can_ingest_fn  ( fd_sched_t * s FD_PARAM_UNUSED ) { return mock_sched_capacity; }
 int   mock_sched_is_drained_fn  ( fd_sched_t * s FD_PARAM_UNUSED ) { return mock_sched_drained; }
+int   mock_sched_owes_poll_fn   ( fd_sched_t * s FD_PARAM_UNUSED ) { return 0; }
 void  mock_sched_abandon_fn     ( fd_sched_t * s FD_PARAM_UNUSED, ulong i, int invalid FD_PARAM_UNUSED ) {
   mock_sched_abandon_cnt++;
   mock_sched_abandon_idx = i;
@@ -181,6 +182,7 @@ mock_sched_get_txn_info_fn( fd_sched_t * s FD_PARAM_UNUSED,
 #define fd_sched_fec_ingest        mock_sched_fec_ingest_fn
 #define fd_sched_can_ingest_cnt    mock_sched_can_ingest_fn
 #define fd_sched_is_drained        mock_sched_is_drained_fn
+#define fd_sched_owes_poll         mock_sched_owes_poll_fn
 #define fd_sched_block_abandon     mock_sched_abandon_fn
 #define fd_sched_cancel            mock_sched_cancel_fn
 #define fd_sched_block_is_discarded mock_sched_is_discarded_fn
@@ -278,6 +280,7 @@ mock_runtime_block_execute_prepare_fn( fd_banks_t *         banks FD_PARAM_UNUSE
 #define fd_txncache_attach_child             mock_txncache_attach_child_fn
 #define fd_progcache_attach_child            mock_progcache_attach_child_fn
 #define fd_accdb_attach_child                mock_accdb_attach_child_fn
+#define fd_accdb_requests_pending(a)         ( (a) ? (fd_accdb_requests_pending)(a) : 0 )
 #define fd_txncache_cancel_fork(tc,f)        ((void)(tc),(void)(f))
 #define fd_progcache_cancel_fork(c,f)        ((void)(c),(void)(f))
 #define fd_accdb_purge(a,f)                  ((void)(a),(void)(f))
@@ -567,7 +570,6 @@ setup_ctx( fd_replay_tile_t * ctx,
   ctx->wfs_complete = 1;
   ctx->is_leader    = 0;
   ctx->supports_leader = 1;
-  ctx->identity_vote_rooted = 1;
   ctx->highwater_leader_slot = ULONG_MAX;
   ctx->next_leader_slot      = ULONG_MAX;
   ctx->reset_slot            = 0UL;
@@ -3769,10 +3771,6 @@ test_identity_switch_quiesces_replay( fd_wksp_t * wksp ) {
   setup_ctx( ctx, wksp );
   memset( keyswitch, 0, sizeof(keyswitch) );
   FD_TEST( fd_node_info_box_join( fd_node_info_box_new( node_info ) ) );
-  void * vote_tracker_mem = fd_wksp_alloc_laddr( wksp, fd_vote_tracker_align(), fd_vote_tracker_footprint(), 1UL );
-  FD_TEST( vote_tracker_mem );
-  ctx->vote_tracker = fd_vote_tracker_join( fd_vote_tracker_new( vote_tracker_mem, 0UL ) );
-  FD_TEST( ctx->vote_tracker );
 
   fd_pubkey_t old_identity = { .ul = { 0x11UL } };
   fd_pubkey_t new_identity = { .ul = { 0x22UL } };
@@ -3842,10 +3840,6 @@ test_ag_set_identity_leader_slot( fd_wksp_t * wksp,
   static fd_keyswitch_t keyswitch[ 1 ];
   ctx->keyswitch = fd_keyswitch_join( fd_keyswitch_new( keyswitch, FD_KEYSWITCH_STATE_UNLOCKED ) );
   FD_TEST( ctx->keyswitch );
-  void * vote_tracker_mem = fd_wksp_alloc_laddr( wksp, fd_vote_tracker_align(), fd_vote_tracker_footprint(), 1UL );
-  FD_TEST( vote_tracker_mem );
-  ctx->vote_tracker = fd_vote_tracker_join( fd_vote_tracker_new( vote_tracker_mem, 42UL ) );
-  FD_TEST( ctx->vote_tracker );
   ctx->slot_out_seq   = fd_mcache_seq_laddr_const( test_stem_mcaches[ ctx->slot_out->idx   ] );
   fd_mcache_seq_update( fd_mcache_seq_laddr( test_stem_mcaches[ ctx->replay_out->idx ] ), 40UL );
   fd_mcache_seq_update( fd_mcache_seq_laddr( test_stem_mcaches[ ctx->slot_out->idx   ] ),  7UL );
@@ -3972,10 +3966,6 @@ test_ag_leader_abandon_on_root_past_leader_slot( fd_wksp_t * wksp ) {
   static fd_keyswitch_t keyswitch[ 1 ];
   ctx->keyswitch = fd_keyswitch_join( fd_keyswitch_new( keyswitch, FD_KEYSWITCH_STATE_UNLOCKED ) );
   FD_TEST( ctx->keyswitch );
-  void * vote_tracker_mem = fd_wksp_alloc_laddr( wksp, fd_vote_tracker_align(), fd_vote_tracker_footprint(), 1UL );
-  FD_TEST( vote_tracker_mem );
-  ctx->vote_tracker = fd_vote_tracker_join( fd_vote_tracker_new( vote_tracker_mem, 42UL ) );
-  FD_TEST( ctx->vote_tracker );
   ctx->slot_out_seq   = fd_mcache_seq_laddr_const( test_stem_mcaches[ ctx->slot_out->idx   ] );
 
   FD_TEST( try_become_leader( ctx, test_stem, FD_METRICS_SAMPLE_REASON_LEADER_START, 0UL ) );
@@ -4185,6 +4175,92 @@ test_ag_become_leader_publishes_parent( fd_wksp_t * wksp ) {
   FD_LOG_NOTICE(( "pass: test_ag_become_leader_publishes_parent" ));
 }
 
+/* The footer published for a block we produce carries the user agent. */
+
+static void
+test_ag_leader_footer_user_agent( fd_wksp_t *  wksp,
+                                  int          bundle_enabled,
+                                  char const * schedule_strategy,
+                                  char const * expected_comment ) {
+  static fd_replay_tile_t ctx[ 1 ];
+  fd_hash_t root_id = { .ul = { 0xBEEFUL } };
+  fd_hash_t id1     = { .ul = { 201UL } };
+  setup_ag_leader_ctx( ctx, wksp, &root_id, &id1 );
+  leader_user_agent_init( ctx, bundle_enabled, schedule_strategy );
+
+  char  expected[ FD_BLOCK_FOOTER_USER_AGENT_MAX+1UL ];
+  ulong expected_len;
+  FD_TEST( fd_version_cstr[ 0 ] ); /* set by fd_boot */
+  FD_TEST( fd_cstr_printf_check( expected, sizeof(expected), &expected_len, "firedancer/v%s %s", fd_version_cstr, expected_comment ) );
+
+  FD_TEST( try_become_leader( ctx, test_stem, FD_METRICS_SAMPLE_REASON_LEADER_START, 0UL ) );
+  ulong out_idx = ctx->replay_out->idx;
+  ulong seq0    = test_stem_seqs[ out_idx ];
+  end_leader_slot( ctx, 2UL );
+  FD_TEST( test_stem_seqs[ out_idx ]==seq0+1UL );
+
+  fd_frag_meta_t const * m = test_stem_mcaches[ out_idx ] + fd_mcache_line_idx( seq0, test_stem_depths[ out_idx ] );
+  FD_TEST( m->sig==REPLAY_SIG_LEADER_FOOTER && m->sz==sizeof(fd_replay_leader_footer_t) );
+  fd_replay_leader_footer_t const * msg = fd_chunk_to_laddr_const( ctx->replay_out->mem, m->chunk );
+  FD_TEST( msg->slot==2UL );
+  FD_TEST( msg->footer.user_agent_len==expected_len );
+  FD_TEST( !memcmp( msg->footer.user_agent, expected, expected_len ) );
+
+  FD_LOG_NOTICE(( "pass: test_ag_leader_footer_user_agent: %s", expected ));
+}
+
+static void
+test_ag_skip_timeout_cancels_replay( fd_wksp_t * wksp ) {
+  static fd_replay_tile_t ctx[ 1 ];
+  fd_hash_t root_id = { .ul = { 0xBEEFUL } };
+  fd_hash_t id1     = { .ul = { 201UL } };
+  fd_hash_t net2    = { .ul = { 402UL } };
+  fd_bank_t * b1 = setup_ag_leader_ctx( ctx, wksp, &root_id, &id1 );
+  FD_TEST( try_become_leader( ctx, test_stem, FD_METRICS_SAMPLE_REASON_LEADER_START, 0UL ) );
+  fd_bank_t * leader = ctx->leader_bank;
+  fd_bank_t * b2     = add_replayable_block( ctx, b1, 2UL, &net2 );
+  fd_bank_t * b3     = fd_banks_new_bank( ctx->banks, b2->idx, 0L, 0 );
+  FD_TEST( b3 );
+  b2->refcnt = 1UL;
+
+  setup_votor_input( ctx, wksp );
+  ulong chunk = ctx->in[ TEST_VOTOR_IN_IDX ].chunk0;
+  fd_votor_msg_t * msg = fd_chunk_to_laddr( ctx->in[ TEST_VOTOR_IN_IDX ].mem, chunk );
+  ulong seq0       = test_stem_seqs[ ctx->replay_out->idx ];
+  ulong rotor_out  = ctx->rotor_out->idx;
+  ulong rotor_seq0 = test_stem_seqs[ rotor_out ];
+  mock_sched_abandon_queues = 1;
+
+  msg->skip_timeout = (fd_votor_skip_timeout_t){ .slot = 2UL };
+  FD_TEST( !returnable_frag( ctx, TEST_VOTOR_IN_IDX, 0UL, FD_VOTOR_SIG_SKIP_TIMEOUT, chunk, sizeof(fd_votor_msg_t), 0UL, 0UL, 0UL, test_stem ) );
+  ctx->votor_final->slot = 2UL;
+  FD_TEST( !returnable_frag( ctx, TEST_VOTOR_IN_IDX, 0UL, FD_VOTOR_SIG_SKIP_TIMEOUT, chunk, sizeof(fd_votor_msg_t), 0UL, 0UL, 0UL, test_stem ) );
+  FD_TEST( !mock_sched_abandon_cnt && b2->state==FD_BANK_STATE_REPLAYABLE );
+
+  ctx->votor_final->slot = 0UL;
+  msg->skip_timeout = (fd_votor_skip_timeout_t){ .slot = 1UL };
+  FD_TEST( !returnable_frag( ctx, TEST_VOTOR_IN_IDX, 0UL, FD_VOTOR_SIG_SKIP_TIMEOUT, chunk, sizeof(fd_votor_msg_t), 0UL, 0UL, 0UL, test_stem ) );
+  FD_TEST( !mock_sched_abandon_cnt && b1->state==FD_BANK_STATE_FROZEN );
+
+  msg->skip_timeout = (fd_votor_skip_timeout_t){ .slot = 2UL };
+  FD_TEST( !returnable_frag( ctx, TEST_VOTOR_IN_IDX, 0UL, FD_VOTOR_SIG_SKIP_TIMEOUT, chunk, sizeof(fd_votor_msg_t), 0UL, 0UL, 0UL, test_stem ) );
+  FD_TEST( mock_sched_abandon_cnt==1UL && mock_sched_abandon_idx==b2->idx );
+  FD_TEST( b2->state==FD_BANK_STATE_DEAD && b3->state==FD_BANK_STATE_DEAD && !b2->refcnt );
+  FD_TEST( ctx->leader_bank==leader && leader->state==FD_BANK_STATE_REPLAYABLE );
+  FD_TEST( !slot_dead_cnt( ctx, seq0 ) );
+  FD_TEST( mock_sched_ref_q==ULONG_MAX );
+  fd_block_id_t key2 = fd_block_id( 2UL, net2.uc );
+  FD_TEST( !fd_block_id_map_ele_query( ctx->block_id_map, &key2, NULL, ctx->block_id_arr ) );
+  mock_sched_abandon_queues = 0;
+
+  fd_hash_t mr4 = { .ul = { 4001UL } };
+  FD_TEST( !deliver_rotor_fec_up( ctx, 4UL, 0U, 0U, 2UL, &net2, &mr4, 0, 0 ) );
+  fd_frag_meta_t const * m = test_stem_mcaches[ rotor_out ] + fd_mcache_line_idx( rotor_seq0, test_stem_depths[ rotor_out ] );
+  FD_TEST( test_stem_seqs[ rotor_out ]==rotor_seq0+1UL && m->sig==REPLAY_SIG_MISSING_FEC );
+
+  FD_LOG_NOTICE(( "pass: test_ag_skip_timeout_cancels_replay" ));
+}
+
 /* Our leader FECs bind to the existing leader bank and never enter
    sched, so a full sched or a full bank pool must not hold them back
    the way it holds back other FECs. */
@@ -4208,9 +4284,9 @@ test_ag_leader_fec_not_gated( fd_wksp_t * wksp ) {
   mock_sched_drained   = 0;
   mock_sched_lane_wait = 1; /* and every lane is taken */
 
-  /* Another block's FEC 0 waits. */
+  /* Another block's FEC 0 waits, blocked on sched capacity. */
   fd_hash_t mr9 = { .ul = { 9001UL } };
-  FD_TEST( deliver_rotor_fec( ctx, 9UL, 0U, 1UL, &id1, &mr9, 0, 0 )==1 );
+  FD_TEST( deliver_rotor_fec( ctx, 9UL, 0U, 1UL, &id1, &mr9, 0, 0 )==2 );
   mock_sched_capacity = ULONG_MAX;
   FD_TEST( deliver_rotor_fec( ctx, 9UL, 0U, 1UL, &id1, &mr9, 0, 0 )==1 );
   mock_sched_capacity = 0UL;
@@ -4337,105 +4413,6 @@ test_snapshot_boot_bank_migration_slot( fd_wksp_t * wksp ) {
 }
 
 static void
-test_wfs_auto_override( fd_wksp_t * wksp ) {
-  static fd_replay_tile_t  ctx[1];
-  static fd_runtime_stack_t stack[1];
-
-  /* auto + MATCH: override fires. */
-  memset( ctx, 0, sizeof(*ctx) );
-  fd_bank_t * root = setup_snapshot_test_ctx( ctx, wksp, stack, 100UL );
-  ctx->wfs_enabled                    = 1;
-  ctx->wfs_hash_is_zero               = 0;
-  ctx->expected_bank_hash             = root->f.bank_hash;
-  ctx->wait_for_supermajority_at_slot = 100UL;
-  ctx->expected_shred_version         = 1234;
-  ctx->wait_for_vote_to_start_leader  = FD_BOOLAU_AUTO;
-  snapshot_done( ctx );
-  FD_TEST( ctx->wait_for_vote_to_start_leader==FD_BOOLAU_FALSE );
-
-  fd_wksp_reset( wksp, 42U );
-
-  /* auto + NOOP (snapshot ahead): resolved to true, the leader gate
-     stays armed because WFS is a no-op. */
-  memset( ctx, 0, sizeof(*ctx) );
-  root = setup_snapshot_test_ctx( ctx, wksp, stack, 200UL );
-  ctx->wfs_enabled                    = 1;
-  ctx->wfs_hash_is_zero               = 0;
-  ctx->expected_bank_hash             = root->f.bank_hash;
-  ctx->wait_for_supermajority_at_slot = 100UL;
-  ctx->expected_shred_version         = 1234;
-  ctx->wait_for_vote_to_start_leader  = FD_BOOLAU_AUTO;
-  snapshot_done( ctx );
-  FD_TEST( ctx->wait_for_vote_to_start_leader==FD_BOOLAU_TRUE );
-  FD_TEST( ctx->wfs_complete );
-
-  fd_wksp_reset( wksp, 42U );
-
-  /* explicit true + MATCH: NOT overridden.  Config validation rejects
-     this combination at startup (see fd_config.c), so replay never sees
-     it in practice; the case is retained to pin the tile behavior. */
-  memset( ctx, 0, sizeof(*ctx) );
-  root = setup_snapshot_test_ctx( ctx, wksp, stack, 100UL );
-  ctx->wfs_enabled                    = 1;
-  ctx->wfs_hash_is_zero               = 0;
-  ctx->expected_bank_hash             = root->f.bank_hash;
-  ctx->wait_for_supermajority_at_slot = 100UL;
-  ctx->expected_shred_version         = 1234;
-  ctx->wait_for_vote_to_start_leader  = FD_BOOLAU_TRUE;
-  snapshot_done( ctx );
-  FD_TEST( ctx->wait_for_vote_to_start_leader==FD_BOOLAU_TRUE );
-
-  fd_wksp_reset( wksp, 42U );
-
-  /* explicit false: stays false. */
-  memset( ctx, 0, sizeof(*ctx) );
-  root = setup_snapshot_test_ctx( ctx, wksp, stack, 100UL );
-  ctx->wfs_enabled                    = 1;
-  ctx->wfs_hash_is_zero               = 0;
-  ctx->expected_bank_hash             = root->f.bank_hash;
-  ctx->wait_for_supermajority_at_slot = 100UL;
-  ctx->expected_shred_version         = 1234;
-  ctx->wait_for_vote_to_start_leader  = FD_BOOLAU_FALSE;
-  snapshot_done( ctx );
-  FD_TEST( ctx->wait_for_vote_to_start_leader==FD_BOOLAU_FALSE );
-
-  fd_wksp_reset( wksp, 42U );
-
-  /* auto + MATCH, but the gossip WFS_DONE raced ahead of the
-     snapshot.  MATCH still clears the gate: we booted at the restart
-     slot, so our vote cannot be rooted regardless of wfs_complete. */
-  memset( ctx, 0, sizeof(*ctx) );
-  root = setup_snapshot_test_ctx( ctx, wksp, stack, 100UL );
-  ctx->wfs_enabled                    = 1;
-  ctx->wfs_hash_is_zero               = 0;
-  ctx->expected_bank_hash             = root->f.bank_hash;
-  ctx->wait_for_supermajority_at_slot = 100UL;
-  ctx->expected_shred_version         = 1234;
-  ctx->wait_for_vote_to_start_leader  = FD_BOOLAU_AUTO;
-  ctx->wfs_complete                   = 1;
-  snapshot_done( ctx );
-  FD_TEST( ctx->wait_for_vote_to_start_leader==FD_BOOLAU_FALSE );
-
-  fd_wksp_reset( wksp, 42U );
-
-  /* WFS disabled: on_snapshot_message leaves the flag alone, because
-     unprivileged_init already resolved it (tested below). */
-  memset( ctx, 0, sizeof(*ctx) );
-  setup_snapshot_test_ctx( ctx, wksp, stack, 0UL );
-  ctx->wait_for_vote_to_start_leader  = FD_BOOLAU_AUTO;
-  snapshot_done( ctx );
-  FD_TEST( ctx->wait_for_vote_to_start_leader==FD_BOOLAU_AUTO );
-
-  /* The WFS disabled path resolves auto to true at init, and leaves
-     an explicit value untouched.  Idempotent. */
-  FD_TEST( wfs_resolve_leader_gate_auto( FD_BOOLAU_AUTO  )==FD_BOOLAU_TRUE  );
-  FD_TEST( wfs_resolve_leader_gate_auto( FD_BOOLAU_TRUE  )==FD_BOOLAU_TRUE  );
-  FD_TEST( wfs_resolve_leader_gate_auto( FD_BOOLAU_FALSE )==FD_BOOLAU_FALSE );
-
-  FD_LOG_NOTICE(( "pass: test_wfs_auto_override" ));
-}
-
-static void
 test_wfs_error_aborts( fd_wksp_t * wksp ) {
   static fd_replay_tile_t   ctx[1];
   static fd_runtime_stack_t stack[1];
@@ -4447,7 +4424,6 @@ test_wfs_error_aborts( fd_wksp_t * wksp ) {
   ctx->expected_bank_hash             = root->f.bank_hash;
   ctx->wait_for_supermajority_at_slot = 100UL;                           /* WFS slot 100 -> ERROR */
   ctx->expected_shred_version         = 1234;
-  ctx->wait_for_vote_to_start_leader  = FD_BOOLAU_AUTO;
 
   pid_t pid = fork();
   FD_TEST( pid>=0 );
@@ -4476,7 +4452,6 @@ test_wfs_bank_hash_mismatch( fd_wksp_t * wksp ) {
   ctx->expected_bank_hash.uc[ 31 ]   ^= 0x01;
   ctx->wait_for_supermajority_at_slot = 100UL;
   ctx->expected_shred_version         = 1234;
-  ctx->wait_for_vote_to_start_leader  = FD_BOOLAU_AUTO;
 
   pid_t pid = fork();
   FD_TEST( pid>=0 );
@@ -4501,7 +4476,6 @@ test_wfs_bank_hash_mismatch( fd_wksp_t * wksp ) {
   ctx->expected_bank_hash.uc[ 31 ]   ^= 0x01;
   ctx->wait_for_supermajority_at_slot = 100UL;
   ctx->expected_shred_version         = 1234;
-  ctx->wait_for_vote_to_start_leader  = FD_BOOLAU_AUTO;
   snapshot_done( ctx );
   FD_TEST( ctx->wfs_complete );
 
@@ -4522,7 +4496,6 @@ test_wfs_done_idempotency( fd_wksp_t * wksp ) {
   ctx->expected_bank_hash             = root->f.bank_hash;
   ctx->wait_for_supermajority_at_slot = 100UL;
   ctx->expected_shred_version         = 1234;
-  ctx->wait_for_vote_to_start_leader  = FD_BOOLAU_AUTO;
   snapshot_done( ctx );
   FD_TEST( !ctx->wfs_complete );
 
@@ -4554,6 +4527,29 @@ test_wfs_done_idempotency( fd_wksp_t * wksp ) {
 }
 
 static void
+test_wfs_match_done_raced( fd_wksp_t * wksp ) {
+  static fd_replay_tile_t   ctx[1];
+  static fd_runtime_stack_t stack[1];
+
+  /* MATCH, but the gossip WFS_DONE raced ahead of the snapshot.  The
+     boot must still succeed and keep wfs_complete set. */
+  memset( ctx, 0, sizeof(*ctx) );
+  fd_bank_t * root = setup_snapshot_test_ctx( ctx, wksp, stack, 100UL );
+  ctx->wfs_enabled                    = 1;
+  ctx->wfs_hash_is_zero               = 0;
+  ctx->expected_bank_hash             = root->f.bank_hash;
+  ctx->wait_for_supermajority_at_slot = 100UL;
+  ctx->expected_shred_version         = 1234;
+  ctx->wfs_complete                   = 1;
+  snapshot_done( ctx );
+  FD_TEST( ctx->wfs_complete );
+  FD_TEST( ctx->is_booted );
+  FD_TEST( ctx->consensus_root_slot==100UL );
+
+  FD_LOG_NOTICE(( "pass: test_wfs_match_done_raced" ));
+}
+
+static void
 test_wfs_boot_publish_order( fd_wksp_t * wksp ) {
   static fd_replay_tile_t   ctx[1];
   static fd_runtime_stack_t stack[1];
@@ -4569,7 +4565,6 @@ test_wfs_boot_publish_order( fd_wksp_t * wksp ) {
   ctx->expected_bank_hash             = root->f.bank_hash;
   ctx->wait_for_supermajority_at_slot = 100UL;
   ctx->expected_shred_version         = 1234;
-  ctx->wait_for_vote_to_start_leader  = FD_BOOLAU_AUTO;
 
   ulong out_idx = ctx->replay_out->idx;
   ulong seq0    = test_stem_seqs[ out_idx ];
@@ -4618,7 +4613,6 @@ test_wfs_leader_gate( fd_wksp_t * wksp ) {
   ctx->expected_bank_hash             = root->f.bank_hash;
   ctx->wait_for_supermajority_at_slot = 100UL;
   ctx->expected_shred_version         = 1234;
-  ctx->wait_for_vote_to_start_leader  = FD_BOOLAU_AUTO;
   snapshot_done( ctx );
   FD_TEST( !ctx->wfs_complete );
 
@@ -4735,11 +4729,11 @@ main( int     argc,
   test_wait_info_leader_gap();
   test_wait_info_snapshot_intervals();
   test_wait_info_produced_incr_cnt( wksp );         fd_wksp_reset( wksp, 42U );
-  test_wfs_auto_override( wksp );                   fd_wksp_reset( wksp, 42U );
   test_snapshot_boot_bank_migration_slot( wksp );   fd_wksp_reset( wksp, 42U );
   test_wfs_error_aborts( wksp );                    fd_wksp_reset( wksp, 42U );
   test_wfs_bank_hash_mismatch( wksp );              fd_wksp_reset( wksp, 42U );
   test_wfs_done_idempotency( wksp );                fd_wksp_reset( wksp, 42U );
+  test_wfs_match_done_raced( wksp );                fd_wksp_reset( wksp, 42U );
   test_wfs_boot_publish_order( wksp );              fd_wksp_reset( wksp, 42U );
   test_wfs_leader_gate( wksp );                     fd_wksp_reset( wksp, 42U );
   test_wfs_done_before_boot( wksp );                fd_wksp_reset( wksp, 42U );
@@ -4777,6 +4771,9 @@ main( int     argc,
   test_ag_leader_abandon_on_root_past_leader_slot( wksp ); fd_wksp_reset( wksp, 42U );
   test_ag_become_leader_refuses_settled_slot( wksp ); fd_wksp_reset( wksp, 42U );
   test_ag_become_leader_publishes_parent( wksp );   fd_wksp_reset( wksp, 42U );
+  test_ag_leader_footer_user_agent( wksp, 0, "balanced", "(scheduler:balanced)"   ); fd_wksp_reset( wksp, 42U );
+  test_ag_leader_footer_user_agent( wksp, 1, "perf",     "(jito; scheduler:perf)" ); fd_wksp_reset( wksp, 42U );
+  test_ag_skip_timeout_cancels_replay( wksp );      fd_wksp_reset( wksp, 42U );
   test_ag_leader_fec_not_gated( wksp );
   fd_wksp_reset( wksp, 42U );
   test_snapmk_start_leader_after_epoch_rollover( wksp );

@@ -84,7 +84,6 @@ FD_STATIC_ASSERT( sizeof(fd_vm_vec_t)==FD_VM_VEC_SIZE, fd_vm_vec size mismatch )
 /* https://github.com/anza-xyz/sbpf/blob/v0.14.4/src/program.rs#L28-L93 */
 /* SIMD-0166 */
 #define FD_VM_SBPF_MANUAL_STACK_FRAME_BUMP(v)              ( v == FD_SBPF_V1 || v == FD_SBPF_V2 ) /* https://github.com/anza-xyz/sbpf/blob/v0.14.4/src/program.rs#L32-L34 */
-#define FD_VM_SBPF_STACK_FRAME_GAPS(v)                     ( v == FD_SBPF_V0 )                    /* https://github.com/anza-xyz/sbpf/blob/v0.14.4/src/program.rs#L36-L38 */
 /* SIMD-0174 */
 #define FD_VM_SBPF_ENABLE_PQR(v)                           ( v == FD_SBPF_V2 )                    /* https://github.com/anza-xyz/sbpf/blob/v0.14.4/src/program.rs#L41-L43 */
 #define FD_VM_SBPF_EXPLICIT_SIGN_EXTENSION_OF_RESULTS(v)   ( v == FD_SBPF_V2 )                    /* https://github.com/anza-xyz/sbpf/blob/v0.14.4/src/program.rs#L45-L47 */
@@ -185,7 +184,7 @@ fd_vm_instr( ulong opcode, /* Assumed valid */
 FD_FN_CONST static inline ulong fd_vm_instr_opcode( ulong instr ) { return   instr      & 255UL;       } /* In [0,256) */
 FD_FN_CONST static inline ulong fd_vm_instr_dst   ( ulong instr ) { return ((instr>> 8) &  15UL);      } /* In [0,16)  */
 FD_FN_CONST static inline ulong fd_vm_instr_src   ( ulong instr ) { return ((instr>>12) &  15UL);      } /* In [0,16)  */
-FD_FN_CONST static inline ulong fd_vm_instr_offset( ulong instr ) { return (ulong)(long)(short)(ushort)(instr>>16); }
+FD_FN_CONST static inline ulong fd_vm_instr_offset( ulong instr ) { return (ulong)(long)((int)(uint)instr >> 16); }
 FD_FN_CONST static inline uint  fd_vm_instr_imm   ( ulong instr ) { return (uint)(instr>>32);          }
 
 FD_FN_CONST static inline ulong fd_vm_instr_opclass       ( ulong instr ) { return  instr      & 7UL; } /* In [0,8)  */
@@ -228,7 +227,11 @@ fd_vm_mem_cfg( fd_vm_t * vm ) {
   }
   vm->region_haddr[FD_VM_STACK_REGION]   = (ulong)vm->stack;  vm->region_ld_sz[FD_VM_STACK_REGION] = (uint)vm->stack_clean; vm->region_st_sz[FD_VM_STACK_REGION] = (uint)vm->stack_clean;
   vm->region_haddr[FD_VM_HEAP_REGION]    = (ulong)vm->heap;   vm->region_ld_sz[FD_VM_HEAP_REGION]  = (uint)vm->heap_clean;  vm->region_st_sz[FD_VM_HEAP_REGION]  = (uint)vm->heap_clean;
+  vm->region_haddr[FD_VM_INPUT_REGION]   = 0UL;               vm->region_ld_sz[FD_VM_INPUT_REGION] = (uint)0UL;             vm->region_st_sz[FD_VM_INPUT_REGION] = (uint)0UL;
   vm->region_haddr[5]                    = 0UL;               vm->region_ld_sz[5]                  = (uint)0UL;             vm->region_st_sz[5]                  = (uint)0UL;
+  memset( vm->region_voff, 0, sizeof(vm->region_voff) );
+  vm->input_cur_idx  = 0U;
+  vm->input_prev_idx = 0U;
   return vm;
 }
 
@@ -283,21 +286,46 @@ fd_vm_generate_access_violation( ulong vaddr, ulong sbpf_version ) {
    is passed in.  This function makes NO guarantees about the input being
    a valid input region offset; the caller is responsible for safely handling
    it. */
+#ifdef __has_builtin
+#define FD_VM_HAS_BUILTIN(x) __has_builtin(x)
+#else
+#define FD_VM_HAS_BUILTIN(x) 0
+#endif
+
 static inline ulong
 fd_vm_get_input_mem_region_idx( fd_vm_t const * vm, ulong offset ) {
-  uint left  = 0U;
-  uint right = vm->input_mem_regions_cnt - 1U;
-  uint mid   = 0U;
-
-  while( left<right ) {
-    mid = (left+right) / 2U;
-    if( offset>=vm->input_mem_regions[ mid ].vaddr_offset+vm->input_mem_regions[ mid ].address_space_reserved ) {
-      left = mid + 1U;
-    } else {
-      right = mid;
+  fd_vm_input_region_t const * regions = vm->input_mem_regions;
+  uint cnt  = vm->input_mem_regions_cnt;
+  uint prev = vm->input_prev_idx;
+  if( FD_LIKELY( prev<cnt ) ) {
+    fd_vm_input_region_t const * rp = &regions[ prev ];
+    if( offset>=rp->vaddr_offset && offset - rp->vaddr_offset < rp->address_space_reserved ) return prev;
+  }
+  uint cur1 = vm->input_cur_idx + 1U;
+  if( FD_LIKELY( cur1<cnt ) ) {
+    fd_vm_input_region_t const * r1 = &regions[ cur1 ];
+    if( offset>=r1->vaddr_offset && offset - r1->vaddr_offset < r1->address_space_reserved ) return cur1;
+    if( cur1 + 1U < cnt ) {
+      fd_vm_input_region_t const * r2 = &regions[ cur1 + 1U ];
+      if( offset>=r2->vaddr_offset && offset - r2->vaddr_offset < r2->address_space_reserved ) return cur1 + 1U;
     }
   }
-  return left;
+  if( offset>=regions[ cnt - 1U ].vaddr_offset ) return cnt - 1U;
+
+  uint base = 0U;
+  uint n    = cnt;
+  while( n>1U ) {
+    uint half = n >> 1;
+    uint mid  = base + half;
+    int  ge   = (offset>=regions[ mid ].vaddr_offset);
+#   if FD_VM_HAS_BUILTIN(__builtin_unpredictable)
+    base = __builtin_unpredictable( ge ) ? mid : base;
+#   else
+    base = fd_uint_if( ge, mid, base );
+#   endif
+    n   -= half;
+  }
+  return base;
 }
 
 /* If the region is an account, handle the resizing logic. This logic
@@ -311,12 +339,6 @@ fd_vm_handle_input_mem_region_oob( fd_vm_t const * vm,
                                    ulong           sz,
                                    ulong           region_idx,
                                    uchar           write ) {
-  /* If virtual_address_space_adjustments is not enabled, we don't need to
-     do anything */
-  if( FD_UNLIKELY( !vm->virtual_address_space_adjustments ) ) {
-    return;
-  }
-
   /* If the access is not a write, we don't need to do anything
      https://github.com/anza-xyz/agave/blob/v3.0.1/transaction-context/src/lib.rs#L523-L525 */
   if( FD_UNLIKELY( !write ) ) {
@@ -374,59 +396,55 @@ fd_vm_handle_input_mem_region_oob( fd_vm_t const * vm,
   }
 }
 
-/* fd_vm_find_input_mem_region returns the translated haddr for a given
-   offset into the input region.  If an offset/sz is invalid or if an
-   illegal write is performed, the sentinel value is returned.  The
-   access must fit within a single input memory region. */
-static inline ulong
-fd_vm_find_input_mem_region( fd_vm_t const * vm,
-                             ulong           offset,
-                             ulong           sz,
-                             uchar           write,
-                             ulong           sentinel ) {
-  if( FD_UNLIKELY( vm->input_mem_regions_cnt==0 ) ) {
-    return sentinel; /* Access is too large */
-  }
+static inline __attribute__((always_inline)) ulong
+fd_vm_find_input_mem_region( fd_vm_t * vm,
+                             ulong     offset,
+                             ulong     sz,
+                             uchar     write,
+                             ulong     sentinel ) {
+  uint cnt = vm->input_mem_regions_cnt;
+  if( FD_UNLIKELY( !cnt ) ) return sentinel;
 
-  /* Binary search to find the correct memory region.  If direct mapping is not
-     enabled, then there is only 1 memory region which spans the input region. */
   ulong region_idx = fd_vm_get_input_mem_region_idx( vm, offset );
-  if( FD_UNLIKELY( region_idx>=vm->input_mem_regions_cnt ) ) {
-    return sentinel; /* Region not found */
-  }
+  if( FD_UNLIKELY( region_idx>=(ulong)cnt ) ) return sentinel;
+  fd_vm_input_region_t * region = &vm->input_mem_regions[ region_idx ];
 
-  ulong bytes_in_region = fd_ulong_sat_sub( vm->input_mem_regions[ region_idx ].region_sz,
-                                            fd_ulong_sat_sub( offset, vm->input_mem_regions[ region_idx ].vaddr_offset ) );
+  if( FD_UNLIKELY( offset<region->vaddr_offset ) ) return sentinel;
+  ulong rel_off         = offset - region->vaddr_offset;
+  ulong bytes_in_region = fd_ulong_sat_sub( (ulong)region->region_sz, rel_off );
 
-  /* If the access is out of bounds, invoke the callback to handle the out of bounds access.
-     This potentially resizes the region if necessary. */
   if( FD_UNLIKELY( sz>bytes_in_region ) ) {
-    fd_vm_handle_input_mem_region_oob( vm, offset, sz, region_idx, write );
+    if( !write ) return sentinel;
+    fd_vm_handle_input_mem_region_oob( vm, offset, sz, region_idx, 1U );
+    bytes_in_region = fd_ulong_sat_sub( (ulong)region->region_sz, rel_off );
+    if( FD_LIKELY( sz>bytes_in_region ) ) return sentinel;
   }
 
-  /* After potentially resizing, re-check the bounds */
-  bytes_in_region = fd_ulong_sat_sub( vm->input_mem_regions[ region_idx ].region_sz,
-                                      fd_ulong_sat_sub( offset, vm->input_mem_regions[ region_idx ].vaddr_offset ) );
-  /* If the access is still out of bounds, return the sentinel */
-  if( FD_UNLIKELY( sz>bytes_in_region ) ) {
-    return sentinel;
+  if( write ) {
+    if( FD_UNLIKELY( !region->is_writable ) ) return sentinel;
+    if( FD_LIKELY( vm->acc_region_metas!=NULL ) && region->acc_region_meta_idx!=ULONG_MAX ) {
+      uchar * touched = vm->acc_region_metas[ region->acc_region_meta_idx ].touched;
+      if( FD_LIKELY( touched ) ) *touched = 1;
+    }
   }
 
-  if( FD_UNLIKELY( write && vm->input_mem_regions[ region_idx ].is_writable==0U ) ) {
-    return sentinel; /* Illegal write */
+  /* Publish the mapping after bounds and write-side bookkeeping succeed. */
+  if( (uint)region_idx != vm->input_cur_idx ) {
+    vm->input_prev_idx = vm->input_cur_idx;
+    vm->input_cur_idx  = (uint)region_idx;
+  }
+  if( FD_LIKELY( region->vaddr_offset + (ulong)region->region_sz <= (1UL<<32) ) ) {
+    vm->region_voff [FD_VM_INPUT_REGION] = (uint)region->vaddr_offset;
+    vm->region_haddr[FD_VM_INPUT_REGION] = region->haddr - region->vaddr_offset;
+    vm->region_ld_sz[FD_VM_INPUT_REGION] = region->region_sz;
+    int fast_st = region->is_writable &&
+      ( write || vm->acc_region_metas==NULL || region->acc_region_meta_idx==ULONG_MAX ||
+        !vm->acc_region_metas[ region->acc_region_meta_idx ].touched ||
+        *vm->acc_region_metas[ region->acc_region_meta_idx ].touched );
+    vm->region_st_sz[FD_VM_INPUT_REGION] = fast_st ? region->region_sz : 0U;
   }
 
-  /* https://github.com/anza-xyz/agave/blob/v4.2.0-beta.1/transaction-context/src/transaction.rs#L546 */
-  if( FD_UNLIKELY( write && vm->acc_region_metas &&
-                   vm->input_mem_regions[ region_idx ].acc_region_meta_idx!=ULONG_MAX ) ) {
-    uchar * touched = vm->acc_region_metas[ vm->input_mem_regions[ region_idx ].acc_region_meta_idx ].touched;
-    if( FD_LIKELY( touched ) ) *touched = 1;
-  }
-
-  ulong start_region_idx = region_idx;
-
-  ulong adjusted_haddr = vm->input_mem_regions[ start_region_idx ].haddr + offset - vm->input_mem_regions[ start_region_idx ].vaddr_offset;
-  return adjusted_haddr;
+  return region->haddr + offset - region->vaddr_offset;
 }
 
 /* FD_VM_GROW_MIN amortizes {stack,heap} growth by rounding up request
@@ -475,7 +493,26 @@ fd_vm_mem_init_full( fd_vm_t * vm ) {
   fd_vm_heap_grow ( vm, vm->heap_max    );
 }
 
-static inline ulong
+ulong
+fd_vm_mem_haddr_slow( fd_vm_t *     vm,
+                      ulong         vaddr,
+                      ulong         sz,
+                      ulong const * vm_region_haddr, /* indexed [0,6) */
+                      uint  const * vm_region_sz,    /* indexed [0,6) */
+                      uchar         write,           /* 1 if the access is a write, 0 if it is a read */
+                      ulong         sentinel );
+
+ulong
+fd_vm_mem_haddr_ld_slow( fd_vm_t * vm,
+                         ulong     vaddr,
+                         ulong     sz );
+
+ulong
+fd_vm_mem_haddr_st_slow( fd_vm_t * vm,
+                         ulong     vaddr,
+                         ulong     sz );
+
+static inline __attribute__((always_inline)) ulong
 fd_vm_mem_haddr( fd_vm_t *       vm,
                  ulong           vaddr,
                  ulong           sz,
@@ -483,53 +520,16 @@ fd_vm_mem_haddr( fd_vm_t *       vm,
                  uint  const *   vm_region_sz,    /* indexed [0,6) */
                  uchar           write,           /* 1 if the access is a write, 0 if it is a read */
                  ulong           sentinel ) {
-  ulong region = FD_VADDR_TO_REGION( vaddr );
+  ulong region = vaddr >> FD_VM_MEM_MAP_REGION_VIRT_ADDR_BITS;
   ulong offset = vaddr & FD_VM_OFFSET_MASK;
-
-  /* Some configurations of the vm have unmapped gaps between each
-     stack frame. If this is the case, we need to check that the access
-     is not in a gap region. */
-  int stack_frame_gaps_enabled = vm->stack_push_frame_count > 1;
-  if( FD_UNLIKELY( region==FD_VM_STACK_REGION && stack_frame_gaps_enabled ) ) {
-    /* If an access starts in a gap region, that is an access violation */
-    if( FD_UNLIKELY( !!(vaddr & 0x1000) ) ) {
-      return sentinel;
-    }
-
-    /* To account for the fact that we have gaps in the virtual address space but not in the
-       physical address space, we need to subtract from the offset the size of all the virtual
-       gap frames underneath it.
-
-       https://github.com/solana-labs/rbpf/blob/b503a1867a9cfa13f93b4d99679a17fe219831de/src/memory_region.rs#L147-L149 */
-    ulong gap_mask = 0xFFFFFFFFFFFFF000;
-    offset = ( ( offset & gap_mask ) >> 1 ) | ( offset & ~gap_mask );
-  }
-
-  /* If the region is an account, handle the resizing logic. This logic corresponds to
-     solana_transaction_context::TransactionContext::access_violation_handler
-
-     https://github.com/anza-xyz/agave/blob/v3.0.1/transaction-context/src/lib.rs#L510-L581 */
-  if( region==FD_VM_INPUT_REGION ) {
-    return fd_vm_find_input_mem_region( vm, offset, sz, write, sentinel );
-  }
-
-  ulong region_sz = (ulong)vm_region_sz[ region ];
-  ulong sz_max    = region_sz - fd_ulong_min( offset, region_sz );
-
-  if( FD_UNLIKELY( sz>sz_max && (region==FD_VM_STACK_REGION || region==FD_VM_HEAP_REGION) ) ) {
-    /* {stack,heap} are lazily initialized.  faults here mean that we
-       need to do some zero initialization work. */
-    ulong need = fd_ulong_sat_add( offset, sz );
-    ulong cap  = fd_ulong_if( region==FD_VM_STACK_REGION, FD_VM_STACK_MAX, vm->heap_max );
-    if( FD_LIKELY( need<=cap ) ) {
-      if( region==FD_VM_STACK_REGION ) fd_vm_stack_grow( vm, need );
-      else                             fd_vm_heap_grow ( vm, need );
-      region_sz = (ulong)vm_region_sz[ region ]; /* republished by grow */
-      sz_max    = region_sz - fd_ulong_min( offset, region_sz );
+  if( FD_LIKELY( region<5UL ) ) {
+    ulong rel       = (ulong)((uint)offset - vm->region_voff[ region ]);
+    ulong region_sz = (ulong)vm_region_sz[ region ];
+    if( FD_LIKELY( sz && sz<=region_sz && rel<=region_sz - sz ) ) {
+      return vm_region_haddr[ region ] + offset;
     }
   }
-
-  return fd_ulong_if( sz<=sz_max, vm_region_haddr[ region ] + offset, sentinel );
+  return fd_vm_mem_haddr_slow( vm, vaddr, sz, vm_region_haddr, vm_region_sz, write, sentinel );
 }
 
 

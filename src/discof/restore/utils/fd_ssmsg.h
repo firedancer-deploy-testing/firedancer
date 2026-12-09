@@ -8,7 +8,7 @@
 #define FD_SSMSG_MANIFEST_FULL        (0) /* A snapshot manifest message from the full snapshot */
 #define FD_SSMSG_MANIFEST_INCREMENTAL (1) /* A snapshot manifest message from the incremental snapshot */
 #define FD_SSMSG_DONE                 (2) /* Indicates the snapshot is fully loaded and tiles are shutting down */
-#define FD_SSMSG_EXPECTED_SLOT        (3) /* Expected rooted slot from incremental snapshot */
+#define FD_SSMSG_EXPECTED_SLOT        (3) /* Expected rooted slot from the last snapshot to be loaded */
 
 FD_FN_CONST static inline ulong
 fd_ssmsg_sig( ulong message ) {
@@ -213,14 +213,6 @@ struct fd_snapshot_manifest_fee_rate_governor {
 
 typedef struct fd_snapshot_manifest_fee_rate_governor fd_snapshot_manifest_fee_rate_governor_t;
 
-struct fd_snapshot_manifest_rent {
-  ulong lamports_per_uint8_year;
-  double exemption_threshold;
-  uchar burn_percent;
-};
-
-typedef struct fd_snapshot_manifest_rent fd_snapshot_manifest_rent_t;
-
 struct fd_snapshot_manifest_blockhash {
    uchar hash[ 32UL ];
    ulong lamports_per_signature;
@@ -261,8 +253,6 @@ struct fd_snapshot_manifest {
      genesis onwards, although in future they may change with new
      feature flags. */
   fd_snapshot_manifest_fee_rate_governor_t fee_rate_governor;
-
-  fd_snapshot_manifest_rent_t rent_params;
 
   /* The slot number for this snapshot (this slot was fully replayed and
      then the snapshot was taken) */

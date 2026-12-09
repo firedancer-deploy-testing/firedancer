@@ -253,6 +253,8 @@ fd_runtime_deposit_delegator_fees( fd_bank_t *         bank,
                                    fd_capture_ctx_t *  capture_ctx,
                                    fd_pubkey_t const * vote_address,
                                    ulong               fees ) {
+  if( FD_UNLIKELY( !fd_stakes_vote_account_sz_ok( accdb, bank->accdb_fork_id, vote_address ) ) ) return 1;
+
   fd_accdb_svm_update_t update[1];
   fd_acc_t acc = fd_accdb_svm_open_rw( bank, accdb, update, vote_address, 0 );
   if( FD_UNLIKELY( !acc.lamports ) ) return 1; /* open_rw released the handle */
@@ -340,9 +342,8 @@ fd_runtime_deposit_or_burn_fee( fd_bank_t *        bank,
   return validator_fee_to_burn + delegator_fee_to_burn;
 }
 
-/* fd_runtime_settle_fees settles transaction fees accumulated during a
-   slot.  A portion is burnt, another portion is credited to the fee
-   collector (typically leader). */
+/* fd_runtime_fee_split burns half the execution fees and assigns the
+   remainder, including all priority fees, to the reward. */
 
 void
 fd_runtime_fee_split( ulong   execution_fees,
@@ -850,15 +851,7 @@ fd_runtime_load_txn_address_lookup_tables( fd_txn_t const *         txn,
    For any feature that is pending (not yet activated on-chain) but has
    an account owned by the feature program, set the in-memory activation
    slot within the bank's featureset to the first slot of the next
-   epoch.  This is needed so that deployment verification (which uses
-   slot+1) can detect features that will activate at the next epoch
-   boundary.
-
-   In Agave, program deployments use the feature set from the next
-   slot via DELAY_VISIBILITY_SLOT_OFFSET.  The runtime environments
-   for deployment are selected based on epoch_of(slot+1):
-   https://github.com/anza-xyz/agave/blob/v3.1.8/runtime/src/bank.rs#L3280-L3295
-   https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/transaction_processor.rs#L339-L345
+   epoch.
 
    This function does NOT write to feature accounts or update the
    lthash.  It only modifies the bank's in-memory feature set. */
@@ -901,11 +894,13 @@ fd_runtime_block_execute_prepare( fd_banks_t *         banks,
   if( FD_LIKELY( bank->f.slot ) ) {
     fd_cost_tracker_store_t * cost_tracker_store = fd_bank_cost_tracker( bank );
     fd_cost_tracker_t *       cost_tracker       = fd_cost_tracker_store_pin( cost_tracker_store, bank->cost_tracker_fork_id );
-    fd_cost_tracker_init( cost_tracker, &bank->f.features, &bank->f.slot_params, bank->f.slot );
+    fd_cost_tracker_init( cost_tracker, &bank->f.slot_params );
     fd_cost_tracker_store_unpin( cost_tracker_store, bank->cost_tracker_fork_id );
   }
 
-  fd_features_prepopulate_upcoming( bank, accdb );
+  if( !FD_FEATURE_ACTIVE_BANK( bank, single_program_runtime_environment ) ) {
+    fd_features_prepopulate_upcoming( bank, accdb );
+  }
   fd_runtime_block_sysvar_update_pre_execute( bank, accdb, capture_ctx );
   FD_TEST( fd_sysvar_cache_validate( bank, accdb ) );
 }
@@ -2036,7 +2031,7 @@ fd_account_meta_checked_sub_lamports( fd_acc_t * acc,
   return FD_EXECUTOR_INSTR_SUCCESS;
 }
 
-/* fd_executor_reuse_bundle_executable scans the runtime's deduplicated
+/* reuse_bundle_executable scans the runtime's deduplicated
    account pools for a programdata account matching programdata_key that
    was already opened by an earlier transaction in the bundle (either as
    a regular transaction account or as a programdata account).  Returns
@@ -2098,7 +2093,7 @@ fd_runtime_prepare_bundle_accounts( fd_runtime_t *      runtime,
     }
     /* Validate account locks before the union acquire below, bounding
        the deduped set within the accdb acquire limit. */
-    if( FD_LIKELY( err==FD_RUNTIME_EXECUTE_SUCCESS ) ) err = fd_executor_validate_account_locks( txn_out );
+    if( FD_LIKELY( err==FD_RUNTIME_EXECUTE_SUCCESS ) ) err = fd_executor_validate_account_locks( bank, txn_in, txn_out );
     if( FD_UNLIKELY( err!=FD_RUNTIME_EXECUTE_SUCCESS ) ) {
       txn_out->err.txn_err = err;
       return err;

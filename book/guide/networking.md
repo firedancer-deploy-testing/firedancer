@@ -1,5 +1,29 @@
 # Networking
 
+## Additional shred destinations
+
+To send an unstaked RPC node or an archive a copy of the shreds your
+validator produces and retransmits, run this on the validator host with
+the receiver's address and UDP port:
+
+```sh [bash]
+$ firedancer add-shred-destination 192.0.2.10:8003
+```
+
+To keep sending to this receiver after a restart, add it to both lists
+in your validator configuration:
+
+```toml
+[tiles.shred]
+    additional_shred_destinations_retransmit = ["192.0.2.10:8003"]
+    additional_shred_destinations_leader = ["192.0.2.10:8003"]
+```
+
+If the receiver needs only one source of shreds, pass
+`--type retransmit` or `--type leader` to [`add-shred-destination`](/api/cli#add-shred-destination)
+and use only the matching configuration list. To stop forwarding to the
+receiver, remove it from any configured lists and restart the validator.
+
 ## `xdp` network provider
 
 Firedancer's default network provider is XDP, which is an advanced Linux
@@ -74,18 +98,16 @@ The iavf provider uses SR-IOV Virtual Functions (VFs) to facilitate kernel
 bypass while also sharing the selected networking device with the Linux
 kernel. iavf takes control of one VF per PF (Physical Function).
 
-`configure init iavf` reuses the highest index VF bound to `vfio-pci`.
-If VFs exist but none are bound to `vfio-pci`, init fails. If no VFs
-exist, it creates VF 0 and binds it to `vfio-pci`. Repeated init therefore
-doesn't add excess VFs.
+`net.iavf.vf_index` sets the VF index Firedancer uses on every PF.
+With the default of `0`, the iavf configure stage creates VF 0 on any
+PF that has no VFs and binds it to `vfio-pci`. Existing VF counts are
+left unchanged.
 
-`configure fini iavf` removes a VF if its associated PF has exactly one
-VF. PFs with multiple VFs retain all of them, and iavf will reuse the
-highest index VF bound to `vfio-pci` upon `configure init iavf`.
+Existing VFs selected by `net.iavf.vf_index` must be bound to `vfio-pci`
+before running the iavf configure stage.
 
-To let other applications use VFs on the same NIC/PFs, keep one VF unused
-per PF and bind it to `vfio-pci` (iavf will use this one), make sure
-to do this before running `configure init iavf`.
+`configure fini iavf` removes VF 0 only when `net.iavf.vf_index` is 0
+and the PF has exactly one VF. PFs with multiple VFs retain all of them.
 
 ## `socket` network provider
 

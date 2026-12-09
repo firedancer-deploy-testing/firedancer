@@ -482,8 +482,12 @@ telemetry = true
     # A minimum of 2 is recommended so one useful snapshot remains if
     # the validator crashes while another snapshot is still being
     # created.
+    #
+    # If a value is 0, downloaded snapshots of that kind are loaded but
+    # not saved to disk.  If both values are 0, snapshots already in
+    # the snapshots directory are not deleted on boot.
     max_full_snapshots_to_keep = 2
-    max_incremental_snapshots_to_keep = 2
+    max_incremental_snapshots_to_keep = 4
 
     # Controls how many times the validator will retry loading a full or
     # incremental snapshot before aborting.  Reasons for retrying a
@@ -690,24 +694,6 @@ telemetry = true
     # abort with an error.
     expected_genesis_hash = ""
 
-    # Indicates if the client should wait for a vote published from this
-    # node to land in a rooted slot before publishing any leader slots.
-    # This check should be enabled to prevent a backup / failover node
-    # from accidentally equivocating (i.e. publishing two slots with the
-    # same slot number but different blockhash) in cases where the
-    # primary node may still be alive.
-    #
-    # During wait-for-supermajority (WFS) this option must be disabled,
-    # in order to prevent the chain from deadlocking on a hard restart
-    # (explicitly enabling it during WFS is rejected).  However, if the
-    # validator is booting after the chain has already moved forward,
-    # this flag must be enabled.  Therefore, set it to "auto" (default)
-    # so that WFS logic handles it automatically (when WFS is not
-    # configured, "auto" resolves to enabled).
-    #
-    # Allowed values are: "auto", true, "true", false or "false".
-    wait_for_vote_to_start_leader = "auto"
-
     # Wait-for-supermajority (WFS) is used during a coordinated hard
     # fork restart, so that all validators agree on the fork before
     # resuming: the network waits until at least 80% of stake is
@@ -769,7 +755,7 @@ telemetry = true
     # have enough memory available, you could dedicate it all to the
     # cache and then never read from or write to disk during operation.
     #
-    # The default value of 12 GiB is large enough to have near-optimal
+    # The default value of 17 GiB is large enough to have near-optimal
     # performance on mainnet.  The cache size has a minimum bound below
     # which the validator will refuse to boot, which depends on whether
     # bundles are enabled and certain other factors.  Transactions
@@ -778,7 +764,7 @@ telemetry = true
     # memory needed to hold a worst case atomic unit of accounts (either
     # a single large, transaction, or a large bundle of large
     # transactions, if enabled).
-    cache_size_gib = 12
+    cache_size_gib = 17
 
 [runtime]
     # Certain slots are considered "live" in the validator if we must
@@ -791,7 +777,7 @@ telemetry = true
     # terms of this "max live slots" parameter, and it is set large
     # enough to make the chain impractical to attack.  For example, a
     # value of 2048 means the validator can go without rooting for
-    # around fifteen minutes without needing to start evicting data.
+    # about seven minutes at 200 ms per slot before evicting data.
     #
     # On hitting this limit, the validator will begin evicting less
     # important slots from memory, meaning their state will be lost and
@@ -846,7 +832,7 @@ telemetry = true
     # This value has been tuned for mainnet performance and it is not
     # recommended to decrease this value, except in development or test
     # environments to decrease memory usage or test edge cases.
-    bpf_shared_frames = 12
+    bpf_shared_frames = 20
 
     # Each execution tile can also keep some number of these frames
     # local to itself for performance reasons.
@@ -1077,6 +1063,12 @@ telemetry = true
     # before transactions are scheduled, and also determining certain
     # transaction metadata like the age of the blockhash it references.
     resolv_tile_count = 1
+
+    # How many dedup tiles to run.  Should be set to 1.  This is
+    # designed to scale out for future network conditions.  There is no
+    # need to run more than 1 dedup tile given current `mainnet`
+    # conditions.
+    dedup_tile_count = 1
 
     # How many verify tiles to run.  Verify tiles perform signature
     # verification on incoming transactions, an expensive operation that
@@ -1361,21 +1353,20 @@ telemetry = true
         # tiles (such as the quic tile).  This allows scaling ingress up
         # to 100 Gbps per net tile.
         #
-        # Only works when XDP is provided by the network driver (see
-        # the xdp_mode option above).  If set to "true" on kernel/hardware
-        # which does not support zero copy, `firedancer run` will fail to
-        # start up with "operation not supported".
-        #
         # xdp_zero_copy can be broken even when enabled on drivers/kernels
         # which supposedly support it.  Support varies wildly by exact Linux
         # version, with regressions being common.  Therefore we recommend
         # leaving this option set to "auto".
         #
+        # On drivers with known XDP bugs, xdp_zero_copy = "true" will
+        # error on startup.  Use "force" to override this check, at risk
+        # of crashing your system.
+        #
         # If "auto" is in use for xdp_mode or native_bond, do not manually set
         # xdp_zero_copy to "true", and instead leave as either "auto" or "false".
         #
         # Its possible values are:
-        #  "true", "false" or "auto" (default)
+        #  "true", "false", "force" or "auto" (default)
         xdp_zero_copy = "auto"
 
         # The poll_mode option determines how Firedancer polls NAPI (Linux's
@@ -1509,13 +1500,28 @@ telemetry = true
         #
         # Smaller values use less memory.  Larger values reduce packet
         # loss caused by excessive scheduling or inter-CPU latency.
+        # Smaller values use less memory and better cache behavior
+        # improving performance.  This comes at a cost of possible
+        # dropped packets during bursts of traffic.
         rx_queue_size = 32768
-        tx_queue_size = 32768
+        tx_queue_size = 4096
 
 
     # This section contains Intel i40e/ice specific network
     # configuration. Only active if [net.provider] is set to "iavf".
     [net.iavf]
+        # This option sets the VF (Virtual Function) index iavf should use
+        # on each PF (Physical Function) and is only relevant to operators
+        # who use VFs.
+        #
+        # If this option is set to 0 (the default), the iavf configure
+        # stage creates one VF on each PF that has no VFs currently
+        # (ie has sriov_numvfs = 0) and binds these new VFs to vfio-pci.
+        #
+        # If VFs already exist on a PF, the VF at `vf_index` must be
+        # manually created and bound to vfio-pci before configuring iavf.
+        vf_index = 0
+
         # Controls the depths of receive (RX) and transmit (TX) queues.
         # Queue depth values must be a power of two. The highest allowed
         # rx/tx_queue_size is 4096 due to Intel queue limits.
@@ -1984,11 +1990,11 @@ telemetry = true
         send_buffer_size_mb = 512
 
         # The maximum size of the on disk event database.  This is an
-        # upper bound on the disk space used.  The GUI tile will start
-        # with an empty database and grow the storage file on disk up to
-        # the limit as needed.  When the database is full, the oldest
-        # values are evicted to make space for new data.  Must be at
-        # least 4 GiB.
+        # upper bound on the disk space used.  The GUI tile allocates
+        # the whole file at startup and refuses to start if the disk
+        # can't hold it.  When the database is full, the oldest values
+        # are evicted to make space for new data.  Must be at least
+        # 10 GiB (larger topologies may require more).
         db_size_gib = 100
 
     [tiles.rpc]

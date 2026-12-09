@@ -24,9 +24,9 @@ struct __attribute__((aligned(64))) fd_txn_p {
    } pack_cu; /* Populated by pack. Execle reads these to populate the other struct of the union. */
    struct {
      uint rebated_cus; /* requested_exec_plus_acct_data_cus-actual used CUs. Pack reads this for CU rebating. */
-     uint actual_consumed_cus; /* non_execution_cus+real execution CUs+real account data cus. PoH reads this for block CU counting. */
+     uint actual_consumed_cus; /* non_execution_cus+real execution CUs+real account data cus. The GUI reads this for CU accounting. */
    } execle_cu; /* Populated by execle. */
-   ulong blockhash_height; /* block height provided by resolv tile when txn arrives at the pack tile. Used when txn is in extra storage in pack. */
+   ulong blockhash_height; /* unused */
   };
   /* Wallclock nanoseconds at which the transaction arrived to the pack tile. Set by pack and intended to be read from a transaction on a pack->execle link. */
   long scheduler_arrival_time_nanos;
@@ -83,7 +83,7 @@ fd_txn_p_copy( fd_txn_p_t *       dst,
 /* fd_txn_e_t: An fd_txn_p_t with expanded address lookup tables */
 struct __attribute__((aligned(64))) fd_txn_e {
    fd_txn_p_t     txnp[1];
-   fd_acct_addr_t alt_accts[FD_TXN_ACCT_ADDR_MAX]; /* The used account is in the fd_txn_t*/
+   fd_acct_addr_t alt_accts[FD_TXN_ALT_ADDR_MAX]; /* The used account is in the fd_txn_t*/
 };
 
 typedef struct fd_txn_e fd_txn_e_t;

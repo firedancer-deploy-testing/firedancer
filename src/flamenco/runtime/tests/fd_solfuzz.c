@@ -85,8 +85,9 @@ fd_solfuzz_runner_new( fd_wksp_t *                         wksp,
   /* Allocate objects */
   ulong const txn_max  = 16UL;
   ulong const progcache_sz = fd_progcache_shmem_min_sz( txn_max );
-  ulong const spad_max = 1750000000UL; /* 1.75GB: 128 accounts * ~10MB + 100MB execute_wrapper
-                                          out buf + 64MB cmp_binary_strict scratch + headroom */
+  ulong const spad_max = 2300000000UL; /* 2.3GB: 128 accounts * ~10MB + 100MB execute_wrapper
+                                          out buf + 64MB cmp_binary_strict scratch + headroom
+                                          + 4 more VM trace buffers of 128MiB */
   ulong const bank_max = 2UL;
 
   ulong const max_accounts         = 1024UL;
@@ -94,7 +95,7 @@ fd_solfuzz_runner_new( fd_wksp_t *                         wksp,
   ulong const writes_per_slot      = 1024UL;
   ulong const partition_cnt        = 8192UL;
   ulong const partition_sz         = (1UL<<30UL);
-  ulong const cache_footprint      = (12UL<<30UL);
+  ulong const cache_footprint      = (16UL<<30UL);
   ulong const cache_min_reserved   = fd_accdb_cache_min_reserved( 1 );
 
   ulong accdb_shmem_sz = fd_accdb_shmem_footprint( max_accounts, max_live_slots,

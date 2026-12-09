@@ -137,7 +137,7 @@ struct fd_snapmk {
 
   /* snapzp worker threads */
 
-  ulong          zp_cnt; /* [0,zp_cnt] out links are to zp */
+  ulong          zp_cnt; /* [0,zp_cnt) out links are to zp */
   ulong const *  zp_cons_fseq[ SNAPZP_TILE_MAX ];
   atomic_ulong * file_off_p;
   atomic_ulong * appendvec_slot_ticket_p;
@@ -283,16 +283,17 @@ struct fd_snapmk {
   ulong             startup_pool_idx;
 
   struct {
-    ulong snapshots_started[ FD_METRICS_ENUM_SNAP_TYPE_CNT ];
-    ulong snapshots_finished[ FD_METRICS_ENUM_SNAP_TYPE_CNT ];
-    ulong last_snapshot_slot_started_full;
-    ulong last_snapshot_slot_started_incremental;
-    ulong last_snapshot_slot_finished_full;
-    ulong last_snapshot_slot_finished_incremental;
-    ulong bytes_compressed;
-    ulong bytes_written;
-    ulong io_blocked_ticks;
-    ulong compress_ticks;
+    ulong      snapshots_started[ FD_METRICS_ENUM_SNAP_TYPE_CNT ];
+    ulong      snapshots_finished[ FD_METRICS_ENUM_SNAP_TYPE_CNT ];
+    ulong      last_snapshot_slot_started_full;
+    ulong      last_snapshot_slot_started_incremental;
+    ulong      last_snapshot_slot_finished_full;
+    ulong      last_snapshot_slot_finished_incremental;
+    ulong      bytes_compressed;
+    ulong      bytes_written;
+    ulong      io_blocked_ticks;
+    ulong      compress_ticks;
+    fd_histf_t disk_write_hist[1];
   } metrics;
 };
 
@@ -450,6 +451,7 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->accdb = fd_accdb_join_readonly( _accdb, accdb_shmem_ro, epoch_fseq, FD_ACCDB_FD_RO );
   FD_TEST( ctx->accdb );
   fd_backup_cache_join( ctx->acc_cache, accdb_shmem_ro, epoch_fseq );
+  fd_histf_join( fd_metrics_histf_new_ns( ctx->metrics.disk_write_hist, FD_MHIST_EDGES_NS( SNAPMK, DISK_WRITE_DURATION_NANOS ) ) );
   {
     FD_SCRATCH_ALLOC_INIT( l, accdb_shmem_ro );
     FD_SCRATCH_ALLOC_APPEND( l, FD_ACCDB_SHMEM_ALIGN, sizeof(fd_accdb_shmem_t) );
@@ -646,6 +648,7 @@ zip_flush( fd_snapmk_t *     ctx,
   }
   ctx->metrics.bytes_written    += comp_wr_;
   ctx->metrics.io_blocked_ticks += (ulong)( t1-t0 );
+  if( FD_LIKELY( comp_sz ) ) fd_histf_sample( ctx->metrics.disk_write_hist, (ulong)( t1-t0 ) );
   ctx->pool_sz[ ctx->snap_idx ] += comp_wr_;
   ctx->comp_buf.pos  = 0UL;
   ctx->comp_buf.size = COMP_BUF_SZ;
@@ -696,6 +699,7 @@ zip_align( fd_snapmk_t * ctx ) {
     long t1 = fd_tickcount();
     ctx->metrics.bytes_written    += pad_sz;
     ctx->metrics.io_blocked_ticks += (ulong)( t1-t0 );
+    fd_histf_sample( ctx->metrics.disk_write_hist, (ulong)( t1-t0 ) );
     ctx->pool_sz[ ctx->snap_idx ] += pad_sz;
     ctx->zstd_padding_sz          += pad_sz;
   }
@@ -841,7 +845,7 @@ snapmk_done_rename( fd_snapmk_t * ctx ) {
   ctx->state = SNAPMK_STATE_DONE;
 }
 
-/* snapshot_sync_advance requests replay to advance the snapshot sync
+/* snapshot_sync_transition requests accdb to advance the snapshot sync
    state machine. */
 
 static void
@@ -964,7 +968,7 @@ zp_rr_next( fd_snapmk_t * ctx ) {
   return ULONG_MAX;
 }
 
-/* zp_alloc allocates a message payload on snapzp_mk[ out_idx ]. */
+/* zp_alloc allocates a message payload on snapmk_zp[ out_idx ]. */
 
 static inline void *
 zp_alloc( fd_snapmk_t * ctx,
@@ -2137,6 +2141,7 @@ metrics_write( fd_snapmk_t * ctx ) {
   FD_MGAUGE_SET    ( SNAPMK, INCREMENTAL_ACCOUNT_EXPECTED,   ctx->delta.ele_total                                           );
 
   FD_MCNT_SET  ( SNAPMK, IO_BLOCKED_DURATION_NANOS,      ctx->metrics.io_blocked_ticks );
+  FD_MHIST_COPY( SNAPMK, DISK_WRITE_DURATION_NANOS,      ctx->metrics.disk_write_hist  );
   FD_MCNT_SET  ( SNAPMK, COMPRESS_DURATION_NANOS,        ctx->metrics.compress_ticks   );
   FD_MGAUGE_SET    ( SNAPMK, DISK_ALLOCATED_BYTES,           disk_alloc_bytes                                               );
 

@@ -83,10 +83,8 @@ typedef struct fd_sched fd_sched_t;
    binomial with a mean of at most the target, and exceeding 8k is a
    super high deviation event.  Only a warmup epoch, which pays every
    stake account in a single partition, could potentially escape that
-   bound.
-
-   FIXME These should scale with CU and block time. */
-#define FD_SCHED_LTHASH_TXN_WRITERS_MAX  (200802UL)
+   bound. */
+#define FD_SCHED_LTHASH_TXN_WRITERS_MAX  (FD_RUNTIME_MAX_TXN_ACC_WRITES_PER_SLOT)
 #define FD_SCHED_LTHASH_START_WRITES_MAX (FD_RDISP_MAX_WRITERS_PER_BLOCK-FD_SCHED_LTHASH_TXN_WRITERS_MAX)
 
 struct fd_sched_alut_ctx {
@@ -403,7 +401,7 @@ fd_sched_new( void *     mem,
 fd_sched_t *
 fd_sched_join( void * mem );
 
-/* Add the data in the FEC set to the scheduler.  If is_last_fec is 1,
+/* Add the data in the FEC set to the scheduler.  If fec->is_last_in_block is 1,
    then this is the last FEC set in the block.  Transactions may span
    FEC set boundaries.  The scheduler is responsible for incrementally
    parsing transactions from concatenated FEC set data.  Assumes that
@@ -436,8 +434,8 @@ fd_sched_can_ingest_cnt( fd_sched_t * sched );
    parent_bank_idx of ULONG_MAX stands for a parent the caller has not
    resolved yet, in which case it will be assumed that a lane is needed.
    Any other parent_bank_idx must be a block tracked by the scheduler.
-   A caller that ingests a FEC set anyway against the advice will get
-   the block unstaged. */
+   A caller that ingests anyway may displace an idle block from its lane;
+   if no lane can be freed, the new block remains unstaged. */
 int
 fd_sched_fec_waits_for_lane( fd_sched_t * sched, ulong parent_bank_idx, int is_first_in_block );
 
@@ -446,6 +444,16 @@ fd_sched_fec_waits_for_lane( fd_sched_t * sched, ulong parent_bank_idx, int is_f
    in-flight work or advances an LtHash drain. */
 int
 fd_sched_is_drained( fd_sched_t * sched );
+
+/* Returns 1 if another poll makes progress without a completion: an
+   LtHash drain is in progress on any lane, or the active block has a
+   created addition ready to surface to an idle exec tile.
+   fd_sched_task_next_ready returns no task for these, so the caller
+   must keep polling rather than wait on a completion.  An addition
+   waiting on an in-flight transaction, or on a busy exec tile, does
+   not count, its completion frees it. */
+int
+fd_sched_owes_poll( fd_sched_t * sched );
 
 /* Claims up to cnt idle exec tiles for footer tasks of the active
    block, whose BLOCK_END is signaled and not done yet.  The tasks

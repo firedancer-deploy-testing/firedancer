@@ -87,7 +87,7 @@ fd_execute_instr( fd_runtime_t *      runtime,
 /*
   Execute the given transaction.
 
-  Makes changes to the accounts DB. */
+  Updates staged account state; fd_runtime_commit_txn persists it. */
 int
 fd_execute_txn( fd_runtime_t *      runtime,
                 fd_bank_t *         bank,
@@ -140,7 +140,9 @@ fd_executor_load_transaction_accounts( fd_bank_t *         bank,
                                        fd_txn_out_t *      txn_out );
 
 int
-fd_executor_validate_account_locks( fd_txn_out_t const * txn_out );
+fd_executor_validate_account_locks( fd_bank_t *          bank,
+                                    fd_txn_in_t const *  txn_in,
+                                    fd_txn_out_t const * txn_out );
 
 int
 fd_executor_consume_cus( fd_txn_out_t * txn_out,
@@ -150,6 +152,7 @@ fd_executor_consume_cus( fd_txn_out_t * txn_out,
    Normally you shouldn't be invoking these manually. */
 int
 fd_instr_stack_push( fd_runtime_t *      runtime,
+                     fd_bank_t const *   bank,
                      fd_txn_in_t const * txn_in,
                      fd_txn_out_t *      txn_out,
                      fd_instr_info_t *   instr );

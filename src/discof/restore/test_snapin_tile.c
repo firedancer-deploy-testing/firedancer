@@ -578,6 +578,7 @@ sync_ctx_init( fd_snapin_tile_t * ctx,
   ctx->full         = 1;
   ctx->tile_idx     = 0UL;
   ctx->lane_cnt     = lane_cnt;
+  ctx->genesis_in_idx = ULONG_MAX;
   ctx->ct_out.idx   = 0UL;
   test_file_off  = 0UL;
   test_stage_mem = NULL;
@@ -701,6 +702,7 @@ test_cluster_new( ulong tile_cnt,
     fd_snapin_tile_t * ctx = &cl->ctx[ t ];
     ctx->tile_idx = t;
     ctx->lane_cnt = lane_cnt;
+    ctx->genesis_in_idx = ULONG_MAX;
     ctx->full     = 1;
     ctx->state    = FD_SNAPSHOT_STATE_IDLE;
     clear_control_barrier( ctx );
@@ -3249,35 +3251,75 @@ test_writer_flush( void ) {
 }
 
 static void
-test_writer_full_buffer_flush( void ) {
-  fd_snapin_tile_t * ctx = test_ctx;
-  sync_ctx_init( ctx, 1UL, FD_SNAPSHOT_STATE_IDLE );
-  test_io_reset();
-
-  ulong data_len = (FD_SNAPIN_WRITE_BUF_MAX-2UL)/2UL-sizeof(fd_accdb_disk_meta_t);
-  uchar * data = aligned_alloc( 64UL, fd_ulong_align_up( data_len, 64UL ) );
+test_writer_flush_threshold( void ) {
+  ulong meta_sz = sizeof(fd_accdb_disk_meta_t);
+  ulong data_sz = fd_ulong_max( FD_SNAPIN_WRITE_FLUSH_SZ, FD_RUNTIME_ACC_SZ_MAX );
+  uchar * data  = aligned_alloc( 64UL, fd_ulong_align_up( data_sz, 64UL ) );
   FD_TEST( data );
-  fd_memset( data, 7, data_len );
+  fd_memset( data, 7, data_sz );
 
   uchar pubkey[ 32UL ] = {1};
   uchar owner [ 32UL ] = {2};
+  fd_snapin_tile_t * ctx = test_ctx;
 
-  FD_TEST( !test_writer_append( ctx, pubkey, owner, data, 42UL, 3UL, data_len, 0 ) );
+  /* The flush check runs before each append, so a buffer one byte
+     short of FD_SNAPIN_WRITE_FLUSH_SZ takes another account. */
+  sync_ctx_init( ctx, 1UL, FD_SNAPSHOT_STATE_IDLE );
+  test_io_reset();
+  FD_TEST( !test_writer_append( ctx, pubkey, owner, data, 42UL, 3UL, FD_SNAPIN_WRITE_FLUSH_SZ-1UL-meta_sz, 0 ) );
+  FD_TEST( ctx->writer.buf_used==FD_SNAPIN_WRITE_FLUSH_SZ-1UL );
+  pubkey[ 0 ] = 2U;
+  FD_TEST( !test_writer_append( ctx, pubkey, owner, data, 42UL, 3UL, 1UL, 0 ) );
+  FD_TEST( !test_pwrite_call_cnt );
+  FD_TEST( ctx->writer.batch.cnt==2UL );
+  FD_TEST( ctx->writer.buf_used==FD_SNAPIN_WRITE_FLUSH_SZ+meta_sz );
+  FD_TEST( !ctx->metrics.accounts_loaded );
+
+  /* A buffer of exactly FD_SNAPIN_WRITE_FLUSH_SZ is flushed, padded to
+     the direct I/O alignment, before the next account is appended. */
+  sync_ctx_init( ctx, 1UL, FD_SNAPSHOT_STATE_IDLE );
+  test_io_reset();
+  pubkey[ 0 ] = 3U;
+  FD_TEST( !test_writer_append( ctx, pubkey, owner, data, 42UL, 3UL, FD_SNAPIN_WRITE_FLUSH_SZ-meta_sz, 0 ) );
+  FD_TEST( ctx->writer.buf_used==FD_SNAPIN_WRITE_FLUSH_SZ );
+  FD_TEST( !test_pwrite_call_cnt );
   pubkey[ 0 ] = 4U;
-  FD_TEST( !test_writer_append( ctx, pubkey, owner, data, 42UL, 3UL, data_len, 0 ) );
-  FD_TEST( ctx->writer.buf_used==FD_SNAPIN_WRITE_BUF_MAX-2UL );
-
-  pubkey[ 0 ] = 5U;
   FD_TEST( !test_writer_append( ctx, pubkey, owner, data, 42UL, 3UL, 1UL, 0 ) );
   FD_TEST( test_pwrite_call_cnt==1UL );
-  FD_TEST( test_pwrite_sz[ 0 ]==FD_SNAPIN_WRITE_BUF_SZ ); /* BUF_MAX-2 padded to the full buffer */
-  FD_TEST( ctx->writer.buf_used==sizeof(fd_accdb_disk_meta_t)+1UL );
+  FD_TEST( test_pwrite_off[ 0 ]==0UL && test_pwrite_sz[ 0 ]==test_padded_sz( FD_SNAPIN_WRITE_FLUSH_SZ ) );
+  FD_TEST( ctx->metrics.accounts_loaded==1UL );
+  FD_TEST( ctx->writer.batch.cnt==1UL );
+  FD_TEST( ctx->writer.buf_used==meta_sz+1UL );
 
   FD_TEST( !writer_flush( ctx ) );
   FD_TEST( test_pwrite_call_cnt==2UL );
-  FD_TEST( test_pwrite_off[ 1 ]==FD_SNAPIN_WRITE_BUF_SZ );
-  FD_TEST( test_pwrite_sz [ 1 ]==test_padded_sz( sizeof(fd_accdb_disk_meta_t)+1UL ) );
-  FD_TEST( test_file_off==FD_SNAPIN_WRITE_BUF_SZ+test_padded_sz( sizeof(fd_accdb_disk_meta_t)+1UL ) );
+  FD_TEST( test_pwrite_off[ 1 ]==test_padded_sz( FD_SNAPIN_WRITE_FLUSH_SZ ) );
+  FD_TEST( test_pwrite_sz [ 1 ]==test_padded_sz( meta_sz+1UL ) );
+  FD_TEST( test_file_off==test_padded_sz( FD_SNAPIN_WRITE_FLUSH_SZ )+test_padded_sz( meta_sz+1UL ) );
+  FD_TEST( ctx->metrics.accounts_loaded==2UL );
+
+  /* Largest batch: one byte short of the threshold plus a maximum size
+     account.  A batch can therefore reach FD_SNAPIN_WRITE_FLUSH_SZ plus
+     ~10 MiB, and its padded size must still fit the buffer. */
+  sync_ctx_init( ctx, 1UL, FD_SNAPSHOT_STATE_IDLE );
+  test_io_reset();
+  pubkey[ 0 ] = 5U;
+  FD_TEST( !test_writer_append( ctx, pubkey, owner, data, 42UL, 3UL, FD_SNAPIN_WRITE_FLUSH_SZ-1UL-meta_sz, 0 ) );
+  pubkey[ 0 ] = 6U;
+  FD_TEST( !test_writer_append( ctx, pubkey, owner, data, 42UL, 3UL, FD_RUNTIME_ACC_SZ_MAX, 0 ) );
+  ulong worst = FD_SNAPIN_WRITE_FLUSH_SZ-1UL+meta_sz+FD_RUNTIME_ACC_SZ_MAX;
+  FD_TEST( !test_pwrite_call_cnt );
+  FD_TEST( ctx->writer.buf_used==worst );
+  FD_TEST( test_padded_sz( worst )<=FD_SNAPIN_WRITE_BUF_SZ );
+  pubkey[ 0 ] = 7U;
+  FD_TEST( !test_writer_append( ctx, pubkey, owner, data, 42UL, 3UL, 1UL, 0 ) );
+  FD_TEST( test_pwrite_call_cnt==1UL );
+  FD_TEST( test_pwrite_off[ 0 ]==0UL && test_pwrite_sz[ 0 ]==test_padded_sz( worst ) );
+  FD_TEST( ctx->metrics.accounts_loaded==2UL );
+  FD_TEST( ctx->writer.batch.cnt==1UL );
+  FD_TEST( ctx->writer.buf_used==meta_sz+1UL );
+  FD_TEST( !writer_flush( ctx ) );
+  FD_TEST( ctx->metrics.accounts_loaded==3UL );
   free( data );
 }
 
@@ -3379,6 +3421,7 @@ wfs_manifest_setup( fd_snapin_tile_t * ctx,
   ctx->state          = FD_SNAPSHOT_STATE_PROCESSING;
   ctx->full           = !!full;
   ctx->lane_cnt       = 1UL;
+  ctx->genesis_in_idx = ULONG_MAX;
   ctx->lead.advertised_slot = slot;
   fd_memcpy( ctx->lead.advertised_hash, hash32, FD_HASH_FOOTPRINT );
   ctx->lead.manifest_out.mem   = (fd_wksp_t *)manifest_mem;
@@ -3412,6 +3455,128 @@ test_wfs_error_incremental( void ) {
   FD_LOG_NOTICE(( "pass: test_wfs_error_incremental" ));
 }
 
+static void
+test_genesis_mismatch( fd_wksp_t * wksp ) {
+  static uchar manifest_mem[ sizeof(fd_snapshot_manifest_t) ] __attribute__((aligned(FD_CHUNK_ALIGN)));
+  static uchar genesis_mem [ sizeof(fd_genesis_meta_t)      ] __attribute__((aligned(FD_CHUNK_ALIGN)));
+  fd_genesis_meta_t * genesis_meta = (fd_genesis_meta_t *)genesis_mem;
+  fd_snapin_tile_t * ctx = test_ctx;
+
+  /* Early mismatch: genesis arrived before the manifest. */
+  fd_snapshot_manifest_t * m = wfs_manifest_setup( ctx, manifest_mem, 50UL, 1 );
+  m->creation_time_seconds                = 1000UL;
+  ctx->lead.manifest_out.idx              = 1UL;
+  ctx->lead.has_genesis                   = 1;
+  ctx->lead.genesis_creation_time_seconds = 2000UL;
+
+  test_pub_cnt = 0UL;
+  process_manifest( ctx, (fd_stem_context_t *)1UL );
+  FD_TEST( ctx->state==FD_SNAPSHOT_STATE_ERROR );
+  FD_TEST( test_pub_cnt==1UL );
+  FD_TEST( test_pub_out_idx[0]==ctx->ct_out.idx );
+  FD_TEST( test_pub_sig[0]==FD_SNAPSHOT_MSG_CTRL_ERROR );
+
+  /* Late genesis arriving after process_manifest: manifest must not be
+     published until genesis arrives via returnable_frag (which carries
+     the message size in sig with sz==0), and NEXT/DONE must be held. */
+  for( int match=0; match<2; match++ ) {
+    fd_wksp_reset( wksp, 1UL );
+    test_populate_txncache_ctx_init( ctx, wksp );
+
+    ulong const slot = 50UL;
+    m = (fd_snapshot_manifest_t *)manifest_mem;
+    fd_memset( m, 0, sizeof(*m) );
+    m->slot                                            = slot;
+    m->parent_slot                                     = slot-1UL;
+    m->creation_time_seconds                           = 1000UL;
+    m->has_accounts_lthash                             = 1;
+    m->has_block_id                                    = 1;
+    m->blockhashes_len                                 = 1UL;
+    m->ticks_per_slot                                  = 64UL;
+    m->epoch_schedule_params.slots_per_epoch           = 432000UL;
+    m->epoch_schedule_params.leader_schedule_slot_offset = 432000UL;
+    m->epoch_stakes[ 0 ].epoch                         = 0UL;
+    m->epoch_stakes[ 1 ].epoch                         = 1UL;
+    fd_lthash_value_t lthash[ 1 ];
+    fd_memcpy( lthash, m->accounts_lthash, sizeof(fd_lthash_value_t) );
+    fd_hash_t parent_bh = {0}, last_bh = {0}, computed[ 1 ];
+    fd_hashes_hash_bank( lthash, &parent_bh, &last_bh, 0UL, computed );
+    fd_memcpy( m->bank_hash, computed->hash, FD_HASH_FOOTPRINT );
+
+    uchar hash32[ 32 ];
+    fd_blake3_hash( m->accounts_lthash, FD_LTHASH_LEN_BYTES, hash32 );
+    ctx->lead.advertised_slot    = slot;
+    fd_memcpy( ctx->lead.advertised_hash, hash32, FD_HASH_FOOTPRINT );
+    ctx->lead.manifest_out.idx   = 1UL;
+    ctx->lead.manifest_out.mem   = (fd_wksp_t *)manifest_mem;
+    ctx->lead.manifest_out.chunk = 0UL;
+    ctx->lead.manifest_out.chunk0 = 0UL;
+    ctx->lead.manifest_out.wmark = 0UL;
+
+    ctx->genesis_in_idx          = 1UL;
+    ctx->in[ 1 ].wksp            = (fd_wksp_t *)genesis_mem;
+    ctx->in[ 1 ].chunk0          = 0UL;
+    ctx->in[ 1 ].wmark           = 0UL;
+    ctx->in[ 1 ].mtu             = sizeof(fd_genesis_meta_t)+64UL;
+
+    uchar status_cache[ 25UL ] __attribute__((aligned(FD_CHUNK_ALIGN))) = {0};
+    FD_STORE( ulong, status_cache,      1UL  );
+    FD_STORE( ulong, status_cache+8UL,  slot );
+    status_cache[ 16UL ] = 1U;
+    FD_STORE( ulong, status_cache+17UL, 0UL  );
+    test_parse_status_cache( ctx, status_cache, sizeof(status_cache) );
+
+    test_pub_cnt = 0UL;
+    process_manifest( ctx, (fd_stem_context_t *)1UL );
+    FD_TEST( ctx->state==FD_SNAPSHOT_STATE_PROCESSING );
+    FD_TEST( ctx->lead.flags.manifest_pending==1 );
+    FD_TEST( test_pub_cnt==0UL );
+    FD_TEST( before_frag( ctx, 0UL, 0UL, FD_SNAPSHOT_MSG_CTRL_NEXT )==-1 );
+    FD_TEST( before_frag( ctx, 0UL, 0UL, FD_SNAPSHOT_MSG_CTRL_DONE )==-1 );
+    FD_TEST( before_frag( ctx, 1UL, 0UL, sizeof(fd_genesis_meta_t) )==0 );
+
+    ctx->state = FD_SNAPSHOT_STATE_FINISHING;
+    fd_memset( genesis_meta, 0, sizeof(*genesis_meta) );
+    genesis_meta->creation_time_seconds = match ? 1000UL : 2000UL;
+    FD_TEST( !returnable_frag( ctx, 1UL, 0UL, sizeof(fd_genesis_meta_t), 0UL, 0UL, 0UL, 0UL, 0UL, (fd_stem_context_t *)1UL ) );
+    FD_TEST( ctx->lead.has_genesis==1 );
+    FD_TEST( !ctx->lead.flags.manifest_pending );
+
+    if( match ) {
+      FD_TEST( ctx->state==FD_SNAPSHOT_STATE_FINISHING );
+      FD_TEST( test_pub_cnt==1UL );
+      FD_TEST( test_pub_out_idx[0]==ctx->lead.manifest_out.idx );
+      FD_TEST( test_pub_sig[0]==fd_ssmsg_sig( FD_SSMSG_MANIFEST_FULL ) );
+      FD_TEST( before_frag( ctx, 0UL, 0UL, FD_SNAPSHOT_MSG_CTRL_NEXT )==0 );
+      FD_TEST( before_frag( ctx, 0UL, 0UL, FD_SNAPSHOT_MSG_CTRL_DONE )==0 );
+    } else {
+      FD_TEST( ctx->state==FD_SNAPSHOT_STATE_ERROR );
+      FD_TEST( test_pub_cnt==1UL );
+      FD_TEST( test_pub_out_idx[0]==ctx->ct_out.idx );
+      FD_TEST( test_pub_sig[0]==FD_SNAPSHOT_MSG_CTRL_ERROR );
+      FD_TEST( before_frag( ctx, 0UL, 0UL, FD_SNAPSHOT_MSG_CTRL_NEXT )==1 );
+      FD_TEST( before_frag( ctx, 0UL, 0UL, FD_SNAPSHOT_MSG_CTRL_DONE )==1 );
+    }
+  }
+
+  /* Late genesis arriving after an error must not publish a stale
+     pending manifest or emit a second ERROR. */
+  sync_ctx_init( ctx, 1UL, FD_SNAPSHOT_STATE_ERROR );
+  ctx->genesis_in_idx          = 1UL;
+  ctx->in[ 1 ].wksp            = (fd_wksp_t *)genesis_mem;
+  ctx->in[ 1 ].chunk0          = 0UL;
+  ctx->in[ 1 ].wmark           = 0UL;
+  ctx->in[ 1 ].mtu             = sizeof(fd_genesis_meta_t)+64UL;
+  ctx->lead.flags.manifest_pending = 1;
+  genesis_meta->creation_time_seconds = 1000UL;
+  test_pub_cnt = 0UL;
+  FD_TEST( !returnable_frag( ctx, 1UL, 0UL, sizeof(fd_genesis_meta_t), 0UL, 0UL, 0UL, 0UL, 0UL, (fd_stem_context_t *)1UL ) );
+  FD_TEST( ctx->lead.has_genesis==1 );
+  FD_TEST( !ctx->lead.flags.manifest_pending );
+  FD_TEST( test_pub_cnt==0UL );
+  FD_LOG_NOTICE(( "pass: test_genesis_mismatch" ));
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -3423,7 +3588,7 @@ main( int     argc,
   test_writer_short_write_and_eintr();
   test_writer_disk_error_fatal();
   test_writer_flush();
-  test_writer_full_buffer_flush();
+  test_writer_flush_threshold();
   test_max_account_staging();
   test_scratch_layout_fits();
 
@@ -3479,6 +3644,7 @@ main( int     argc,
   fd_wksp_reset( wksp, 1UL ); test_populate_txncache_accepts_empty_rooted_status_cache( wksp );
 
   test_wfs_error_incremental();
+  test_genesis_mismatch( wksp );
   fd_wksp_delete_anonymous( wksp );
 
   test_eager_claim_coverage();

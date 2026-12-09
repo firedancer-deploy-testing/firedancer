@@ -79,6 +79,11 @@ typedef struct fd_vm_acc_region_meta fd_vm_acc_region_meta_t;
 
 struct __attribute__((aligned(FD_VM_HOST_REGION_ALIGN))) fd_vm {
 
+  /* registers, indexed [0,FD_VM_REG_CNT), with padding
+     Keeping these at the top of vm helps vm->reg[i] instruction coding,
+     and uses less uops. */
+  ulong reg[ FD_VM_REG_MAX ];
+
   /* VM configuration */
 
   /* FIXME: suspect these three should be replaced by some kind of VM
@@ -113,7 +118,7 @@ struct __attribute__((aligned(FD_VM_HOST_REGION_ALIGN))) fd_vm {
   /* FIXME: ADD BIT VECTOR OF FORBIDDEN BRANCH TARGETS (E.G.
      INTO THE MIDDLE OF A MULTIWORD INSTRUCTION) */
 
-  fd_sbpf_syscalls_t const * syscalls; /* The map of syscalls (sharable over multiple concurrently running vm) */
+  uint syscall_set; /* FD_SBPF_SYSCALL_* bit set */
 
   fd_vm_trace_t * trace; /* Location to stream traces (no tracing if NULL) */
 
@@ -159,13 +164,12 @@ struct __attribute__((aligned(FD_VM_HOST_REGION_ALIGN))) fd_vm {
      These mappings are encoded in a software TLB consisting of three
      6-element arrays: region_haddr, region_ld_sz and region_st_sz.
 
-     region_haddr[i] gives the location in host address space of the
-     first byte in region i.  region_{ld,st}_sz[i] gives the number of
-     mappable bytes in this region for {loads,stores}.  Note that
-     region_{ld,st}_sz[i]<2^32.  Further note that
-     [region_haddr[i],region_haddr[i]+region_{ld,st}_sz[i]) does not
-     wrap around in host address space and does not overlap with any
-     other usages.
+     region_haddr[i] + offset gives the host address of offset within
+     region i for offset in [region_voff[i],region_voff[i]+region_{ld,st}_sz[i])
+     (region_voff[i] is zero for regions 0..3).  region_{ld,st}_sz[i]
+     gives the number of mappable bytes for {loads,stores}.  Note that
+     region_{ld,st}_sz[i]<2^32, and the mapped host range does not wrap
+     around in host address space or overlap with any other usages.
 
      region_{ld,st}_sz[0] and region_{ld,st}_sz[5] are zero such that
      requests to access data from a positive sz range in these regions
@@ -177,8 +181,11 @@ struct __attribute__((aligned(FD_VM_HOST_REGION_ALIGN))) fd_vm {
      any positive sz range in this region will fail, making region 1
      unwritable.
 
-     Input addresses are translated through input_mem_regions, not these
-     arrays.  The entries at FD_VM_INPUT_REGION are unused. */
+     The entries at FD_VM_INPUT_REGION cache the most recently used
+     input sub-region.  region_voff gives its start offset within the
+     input address space and is zero for regions 0..3.  A zero
+     region_st_sz forces the first write to an untouched account through
+     the slow path. */
 
    /* FIXME: If accessing memory beyond the end of the current heap
       region is not allowed, sol_alloc_free will need to update the tlb
@@ -197,37 +204,31 @@ struct __attribute__((aligned(FD_VM_HOST_REGION_ALIGN))) fd_vm {
                                                                 The virtual addresses of each region are contiguous and
                                                                 strictly increasing. */
   uint                      input_mem_regions_cnt;
+  uint                      region_voff[5];                  /* Start offset of each cached mapping; zero for regions 0..3 */
+  uint                      input_cur_idx;                   /* Cached input sub-region index */
+  uint                      input_prev_idx;                  /* Previous input sub-region index */
   fd_vm_acc_region_meta_t * acc_region_metas;                /* Represents a mapping from the instruction account indices
                                                                 from the instruction context to the input memory region index
                                                                 of the account's metadata region in the input space. */
-  uchar                     is_deprecated;                   /* The vm requires additional checks in certain CPIs if the
-                                                                vm's current instance was initialized by a deprecated program. */
 
-  ulong                     reg   [ FD_VM_REG_MAX         ]; /* registers, indexed [0,FD_VM_REG_CNT).  Note that FD_VM_REG_MAX>FD_VM_REG_CNT.
-                                                                As such, malformed instructions, which can have src/dst reg index in
-                                                                [0,FD_VM_REG_MAX), cannot access info outside reg.  Aligned 8. */
   fd_sha256_t * sha; /* Pre-joined SHA instance. This should be re-initialised before every use. */
 
   ulong magic;    /* ==FD_VM_MAGIC */
 
-  int   direct_mapping;                         /* If direct mapping feature flag is enabled */
-  int   syscall_parameter_address_restrictions; /* If syscall_parameter_address_restrictions feature flag is enabled */
-  int   virtual_address_space_adjustments;      /* If virtual_address_space_adjustments feature flag is enabled */
-
   ulong stack_frame_sz;                  /* Stack frame size in bytes; 0 for manually adjusted stacks */
-  ulong stack_push_frame_count;          /* The number of stack frames to adjust the stack by on every stack push */
 
   /* Agave uses the segv vaddr in several different cases, including:
      - Determining whether or not to return a regular or stack access violation
-     - (If direct mapping is enabled) determining the instruction error
-       code to return on store operations. */
+     - Determining the instruction error code to return on account
+       data access violations. */
   ulong segv_vaddr;
   ulong segv_access_len;
-  uchar segv_access_type;
 
   ulong sbpf_version;     /* SBPF version, SIMD-0161 */
 
-  int dump_syscall_to_pb; /* If true, syscalls will be dumped to the specified output directory */
+  uchar is_deprecated;    /* Additional CPI checks if initialized by a deprecated loader */
+  uchar segv_access_type;
+  int   dump_syscall_to_pb; /* If true, syscalls will be dumped to the specified output directory */
 
   /* fd_vm_new zero-initializes up to this point only */
 
@@ -236,8 +237,7 @@ struct __attribute__((aligned(FD_VM_HOST_REGION_ALIGN))) fd_vm {
   fd_vm_shadow_t shadow[ FD_VM_STACK_FRAME_MAX ] __attribute__((aligned(16)));
 
   /* Stack storage, indexed [0,FD_VM_STACK_MAX).  Fixed stack frames
-     occupy FD_VM_STACK_FRAME_SZ bytes each.  When enabled, guard gaps
-     exist only in the VM address space, not in this host buffer.
+     occupy FD_VM_STACK_FRAME_SZ bytes each.
      reg[10] holds a VM stack address, not an offset into this array. */
   uchar stack[ FD_VM_STACK_MAX ] __attribute__((aligned(FD_VM_HOST_REGION_ALIGN)));
 
@@ -257,7 +257,7 @@ FD_PROTOTYPES_BEGIN
    integer power of 2.  FOOTPRINT is a multiple of align.
    These are provided to facilitate compile time declarations. */
 #define FD_VM_ALIGN     FD_VM_HOST_REGION_ALIGN
-#define FD_VM_FOOTPRINT (527872UL)
+#define FD_VM_FOOTPRINT (527856UL)
 
 /* fd_vm_{align,footprint} give the needed alignment and footprint
    of a memory region suitable to hold an fd_vm_t.
@@ -316,16 +316,12 @@ fd_vm_init(
    ulong                     entry_pc,
    ulong const *             calldests,
    ulong                     sbpf_version,
-   fd_sbpf_syscalls_t *      syscalls,
    fd_vm_trace_t *           trace,
    fd_sha256_t *             sha,
    fd_vm_input_region_t *    mem_regions,
    uint                      mem_regions_cnt,
    fd_vm_acc_region_meta_t * acc_region_metas,
    uchar                     is_deprecated,
-   int                       direct_mapping,
-   int                       syscall_parameter_address_restrictions,
-   int                       virtual_address_space_adjustments,
    int                       dump_syscall_to_pb,
    ulong const               reg[ FD_VM_REG_CNT ] );
 

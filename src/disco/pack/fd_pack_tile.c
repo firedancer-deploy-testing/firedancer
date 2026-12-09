@@ -249,7 +249,10 @@ typedef struct {
     ulong slot_max_write_cost_per_acct;
     ulong slot_max_allocated_data_per_block;
     ulong slot_max_data_shreds;
+    ulong slot_max_v1_account_locks;
   } limits;
+  ulong max_cost_per_block;         /* config->limits.max_cost_per_block, caps leader's slot_max_cost */
+  ulong max_shreds_per_block;       /* config->limits.max_shreds_per_block, caps leader's slot_max_data_shreds */
   ulong bench_max_shreds_per_block; /* [development.bench], floors the leader's slot_max_data_shreds */
 
   /* If drain_execle is non-zero, then the pack tile must wait until all
@@ -443,6 +446,7 @@ scratch_footprint( fd_topo_tile_t const * tile ) {
     .max_txn_per_microblock       = EFFECTIVE_TXN_PER_MICROBLOCK,
     .max_microblocks_per_block    = (ulong)UINT_MAX, /* Limit not known yet */
     .max_allocated_data_per_block = FD_PACK_MAX_ALLOCATED_DATA_PER_BLOCK,
+    .max_v1_account_locks         = MAX_TX_ACCOUNT_LOCKS,
   }};
 
   ulong l = FD_LAYOUT_INIT;
@@ -937,7 +941,21 @@ after_credit( fd_pack_ctx_t *     ctx,
 
 
 /* At this point, we have started receiving frag seq with details in
-    mline at time now.  Speculatively process it here. */
+   mline at time now.  Speculatively process it here. */
+
+static inline int
+before_frag( fd_pack_ctx_t * ctx,
+             ulong           in_idx,
+             ulong           seq FD_PARAM_UNUSED,
+             ulong           sig ) {
+  if( FD_UNLIKELY( ctx->in_kind[ in_idx ]==IN_KIND_REPLAY ) ) {
+    return sig!=REPLAY_SIG_TXN_EXECUTED && sig!=REPLAY_SIG_BECAME_LEADER;
+  }
+  if( FD_UNLIKELY( ctx->in_kind[ in_idx ]==IN_KIND_EXECLE ) ) {
+    return sig!=ctx->leader_slot;
+  }
+  return 0;
+}
 
 static inline void
 during_frag( fd_pack_ctx_t * ctx,
@@ -995,7 +1013,7 @@ during_frag( fd_pack_ctx_t * ctx,
     fd_txn_t * txn  = fd_txn_m_txn_t( txnm );
 
     ulong addr_table_sz = 32UL*txn->addr_table_adtl_cnt;
-    FD_TEST( addr_table_sz<=32UL*FD_TXN_ACCT_ADDR_MAX );
+    FD_TEST( addr_table_sz<=32UL*FD_TXN_ALT_ADDR_MAX );
 
     if( FD_UNLIKELY( (ctx->leader_slot==ULONG_MAX) & (sig>ctx->highest_observed_block_height) ) ) {
       /* Using the resolv tile's knowledge of the current block height
@@ -1136,16 +1154,18 @@ after_frag( fd_pack_ctx_t *     ctx,
        the next microblock would not fit in two FEC sets, then pad out
        that batch.  An Alpenglow block has no tick entries besides the
        closing alpentick, which the end of block reserve covers. */
-    ulong shreds            = fd_ulong_max( ctx->_became_leader->limits.slot_max_data_shreds, ctx->bench_max_shreds_per_block );
+    ulong shreds            = fd_ulong_min( fd_ulong_max( ctx->_became_leader->limits.slot_max_data_shreds, ctx->bench_max_shreds_per_block ),
+                                            ctx->max_shreds_per_block );
     ulong max_microblock_sz = sizeof(fd_entry_batch_header_t) + EFFECTIVE_TXN_PER_MICROBLOCK*FD_TPU_MTU;
     ulong base_max_data     = fd_shred_batch_pack_data_max( shreds, max_microblock_sz );
     FD_TEST( base_max_data );
     ctx->slot_max_data        = base_max_data;
 
-    ctx->limits.slot_max_cost                     = ctx->_became_leader->limits.slot_max_cost;
+    ctx->limits.slot_max_cost                     = fd_ulong_min( ctx->_became_leader->limits.slot_max_cost, ctx->max_cost_per_block );
     ctx->limits.slot_max_write_cost_per_acct      = ctx->_became_leader->limits.slot_max_write_cost_per_acct;
     ctx->limits.slot_max_allocated_data_per_block = ctx->_became_leader->limits.slot_max_allocated_data_per_block;
     ctx->limits.slot_max_data_shreds              = shreds;
+    ctx->limits.slot_max_v1_account_locks         = ctx->_became_leader->limits.slot_max_v1_account_locks;
 
     double tick_per_ns = ctx->clock->epoch->w;
     long end_ticks = now_ticks + (long)((double)fd_long_max( ctx->_became_leader->slot_end_ns - now_ns, 1L )*tick_per_ns);
@@ -1183,6 +1203,7 @@ after_frag( fd_pack_ctx_t *     ctx,
     limits->max_write_cost_per_acct = ctx->limits.slot_max_write_cost_per_acct;
     limits->max_txn_per_microblock = ULONG_MAX; /* unused */
     limits->max_allocated_data_per_block = ctx->limits.slot_max_allocated_data_per_block;
+    limits->max_v1_account_locks = ctx->limits.slot_max_v1_account_locks;
     fd_pack_set_block_limits( ctx->pack, limits );
     fd_pack_pacing_update_consumed_cus( ctx->pacer, fd_pack_current_block_cost( ctx->pack ), now );
 
@@ -1282,6 +1303,7 @@ unprivileged_init( fd_topo_t const *      topo,
     .max_txn_per_microblock       = EFFECTIVE_TXN_PER_MICROBLOCK,
     .max_microblocks_per_block    = (ulong)UINT_MAX, /* Limit not known yet */
     .max_allocated_data_per_block = FD_PACK_MAX_ALLOCATED_DATA_PER_BLOCK,
+    .max_v1_account_locks         = MAX_TX_ACCOUNT_LOCKS,
   }};
 
   ulong pack_footprint = fd_pack_footprint( tile->pack.max_pending_transactions, bundle_meta_sz( tile ), tile->pack.execle_tile_count, limits_upper );
@@ -1298,6 +1320,7 @@ unprivileged_init( fd_topo_t const *      topo,
     .max_txn_per_microblock       = EFFECTIVE_TXN_PER_MICROBLOCK,
     .max_microblocks_per_block    = (ulong)UINT_MAX, /* Limit not known yet */
     .max_allocated_data_per_block = FD_PACK_MAX_ALLOCATED_DATA_PER_BLOCK,
+    .max_v1_account_locks         = MAX_TX_ACCOUNT_LOCKS_V0,
   }};
 
   ctx->pack = fd_pack_join( fd_pack_new( FD_SCRATCH_ALLOC_APPEND( l, fd_pack_align(), pack_footprint ),
@@ -1407,11 +1430,14 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->auction_spacing_tick          = (long)(tick_per_ns*(double)FD_PACK_AUCTION_SPACING_NS);
   ctx->auction_interval_tick         = (long)(tick_per_ns*(double)FD_PACK_AUCTION_INTERVAL_NS);
   ctx->use_consumed_cus              = tile->pack.use_consumed_cus;
+  ctx->max_cost_per_block            = tile->pack.max_cost_per_block;
+  ctx->max_shreds_per_block          = tile->pack.max_shreds_per_block;
   ctx->bench_max_shreds_per_block    = tile->pack.bench_max_shreds_per_block;
   ctx->crank->enabled                = tile->pack.bundle.enabled;
 
   ctx->limits.slot_max_cost                = limits_lower->max_cost_per_block;
   ctx->limits.slot_max_write_cost_per_acct = limits_lower->max_write_cost_per_acct;
+  ctx->limits.slot_max_v1_account_locks    = limits_lower->max_v1_account_locks;
 
   ctx->execle_cnt       = tile->pack.execle_tile_count;
   ctx->poll_cursor      = 0;
@@ -1523,6 +1549,7 @@ populate_allowed_fds( fd_topo_t const *      topo,
 #define STEM_CALLBACK_NEXT_DEADLINE       next_deadline
 #define STEM_CALLBACK_BEFORE_CREDIT       before_credit
 #define STEM_CALLBACK_AFTER_CREDIT        after_credit
+#define STEM_CALLBACK_BEFORE_FRAG         before_frag
 #define STEM_CALLBACK_DURING_FRAG         during_frag
 #define STEM_CALLBACK_AFTER_FRAG          after_frag
 #define STEM_CALLBACK_METRICS_WRITE       metrics_write

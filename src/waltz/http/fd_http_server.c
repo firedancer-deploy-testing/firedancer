@@ -19,7 +19,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 
-#define FD_HTTP_ZSTD_COMPRESSION_LEVEL 3
+#define FD_HTTP_ZSTD_COMPRESSION_LEVEL 1
 /* levels 4-15 are compiled out of libfd_zstd (third_party/zstd/Local.mk) */
 FD_STATIC_ASSERT( FD_HTTP_ZSTD_COMPRESSION_LEVEL<=3 || FD_HTTP_ZSTD_COMPRESSION_LEVEL>=16, zstd_level );
 #define ZSTD_STATIC_LINKING_ONLY
@@ -944,6 +944,10 @@ read_conn_http( fd_http_server_t * http,
 }
 
 static void
+write_conn_ws( fd_http_server_t * http,
+               ulong              conn_idx );
+
+static void
 read_conn_ws( fd_http_server_t * http,
               ulong              conn_idx ) {
   struct fd_http_server_ws_connection * conn = &http->ws_conns[ conn_idx-http->max_conns ];
@@ -1098,6 +1102,12 @@ again:
 
   conn->recv_started_msg  = 0;
   conn->recv_bytes_parsed = 0UL;
+  /* Start sending this message's response before handling the next
+     one, so pipelined requests don't wait behind each other.  The
+     write is non-blocking; whatever is left is sent once the socket is
+     writable, as usual. */
+  write_conn_ws( http, conn_idx );
+  if( FD_UNLIKELY( -1==http->pollfds[ conn_idx ].fd ) ) return; /* Connection was closed by the write */
   if( FD_UNLIKELY( trailing_data_len ) ) {
     memmove( conn->recv_bytes, trailing_data, trailing_data_len );
     goto again; /* Might be another message in the buffer to process */
@@ -1177,6 +1187,9 @@ write_conn_http( fd_http_server_t * http,
           break;
         case 501:
           FD_TEST( fd_cstr_printf_check( header_buf, sizeof( header_buf ), &response_len, "HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\n" ) );
+          break;
+        case 503:
+          FD_TEST( fd_cstr_printf_check( header_buf, sizeof( header_buf ), &response_len, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n" ) );
           break;
         default:
           FD_TEST( fd_cstr_printf_check( header_buf, sizeof( header_buf ), &response_len, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n" ) );

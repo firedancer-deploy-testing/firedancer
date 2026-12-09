@@ -8,16 +8,6 @@
 static inline void set_memory_region( uchar * mem, ulong sz ) { for( ulong i=0UL; i<sz; i++ ) mem[i] = (uchar)(i & 0xffUL); }
 
 static void
-test_vm_syscall_toggle_direct_mapping( fd_vm_t * vm_ctx, int enable ) {
-  ulong slot = enable ? 0UL : FD_FEATURE_DISABLED;
-  char const * one_offs[] = { "CR3dVN2Yoo95Y96kLSTaziWDAQT2MNEpiWh5cqVq2pNE", "EDGMC5kxFxGk4ixsNkGt8bW7QL5hDMXnbwaZvYMwNfzF", "7VgiehxNxu53KdxgLspGQY8myE6f7UokaWa4jsGcaSz" };
-  fd_features_enable_one_offs( &vm_ctx->instr_ctx->bank->f.features, one_offs, 3U, slot );
-  vm_ctx->direct_mapping = enable;
-  vm_ctx->syscall_parameter_address_restrictions = enable;
-  vm_ctx->virtual_address_space_adjustments = enable;
-}
-
-static void
 test_vm_syscall_sysvar_errors( fd_vm_t * vm ) {
   fd_sbpf_syscall_func_t getters[] = {
     fd_vm_syscall_sol_get_clock_sysvar,
@@ -26,7 +16,6 @@ test_vm_syscall_sysvar_errors( fd_vm_t * vm ) {
     fd_vm_syscall_sol_get_last_restart_slot_sysvar,
     fd_vm_syscall_sol_get_epoch_rewards_sysvar,
   };
-  vm->syscall_parameter_address_restrictions = 1;
   for( ulong i=0UL; i<sizeof(getters)/sizeof(getters[0]); i++ ) {
     test_vm_clear_txn_ctx_err( vm->instr_ctx->txn_out );
     FD_TEST( getters[i]( vm, FD_VM_MEM_MAP_INPUT_REGION_START, 0UL, 0UL, 0UL, 0UL )==FD_VM_SYSCALL_ERR_INVALID_POINTER );
@@ -55,7 +44,6 @@ test_vm_syscall_sysvar_errors( fd_vm_t * vm ) {
     FD_TEST( vm->instr_ctx->txn_out->err.exec_err==FD_EXECUTOR_INSTR_ERR_UNSUPPORTED_SYSVAR );
   }
   vm->instr_ctx->sysvar_cache = saved_cache;
-  vm->syscall_parameter_address_restrictions = 0;
   test_vm_clear_txn_ctx_err( vm->instr_ctx->txn_out );
 }
 
@@ -319,49 +307,141 @@ test_vm_syscall_sol_log_data( char const *            test_case_name,
   FD_LOG_NOTICE(( "Passed test program (%s)", test_case_name ));
 }
 
+/* Every table entry sits in its hash slot under murmur3_32(name) and
+   the loader's table agrees with the VM's. */
+
 static void
-dump_syscall_table( void ) {
-  fd_sbpf_syscalls_t _syscalls[ 1UL<<FD_SBPF_SYSCALLS_LG_SLOT_CNT ] = {0};
-  fd_sbpf_syscalls_t * syscalls = fd_sbpf_syscalls_join( fd_sbpf_syscalls_new( _syscalls ) );
-  FD_TEST( syscalls );
+test_syscall_tbl( void ) {
+  ulong cnt = 0UL;
+# define X( key, name, func, gate ) cnt++;
+  FD_SBPF_SYSCALLS( X )
+# undef X
 
-  FD_TEST( fd_vm_syscall_register_all( syscalls, 0 )==FD_VM_SUCCESS );
-
-  FD_LOG_NOTICE(( "Syscall table" ));
-  for( ulong slot=0UL; slot<(1UL<<FD_SBPF_SYSCALLS_LG_SLOT_CNT); slot++ ) {
-    fd_sbpf_syscalls_t * entry = syscalls+slot;
-    if( entry->func ) {
-      FD_LOG_NOTICE(( "  %08x %s", (uint)entry->key, entry->name ));
+  ulong used = 0UL;
+  for( ulong slot=0UL; slot<FD_SBPF_SYSCALL_SLOT_CNT; slot++ ) {
+    fd_vm_syscall_t const * e = fd_vm_syscall_tbl+slot;
+    FD_TEST( e->key ==fd_sbpf_syscall_tbl[ slot ].key  );
+    FD_TEST( e->gate==fd_sbpf_syscall_tbl[ slot ].gate );
+    if( !e->gate ) {
+      FD_TEST( !fd_vm_syscall_query( e->key, FD_SBPF_SYSCALL_ALL ) );
+      continue;
     }
+    FD_TEST( fd_uint_is_pow2( e->gate ) && (e->gate & FD_SBPF_SYSCALL_ALL) );
+    FD_TEST( e->func );
+    FD_TEST( e->key==fd_murmur3_32( e->name, strlen( e->name ), 0U ) );
+    FD_TEST( FD_SBPF_SYSCALL_SLOT( e->key )==slot );
+    FD_TEST( fd_vm_syscall_query ( e->key, e->gate )==e );
+    FD_TEST( fd_sbpf_syscall_test( e->key, e->gate ) );
+    FD_TEST( !fd_vm_syscall_query ( e->key, FD_SBPF_SYSCALL_ALL & ~e->gate ) );
+    FD_TEST( !fd_sbpf_syscall_test( e->key, FD_SBPF_SYSCALL_ALL & ~e->gate ) );
+    used++;
   }
-
-  fd_sbpf_syscalls_delete( fd_sbpf_syscalls_leave( syscalls ) );
+  FD_TEST( used==cnt );
 }
 
-/* Feature-gated syscalls must stay unregistered at slot 0 when their
+/* Feature-gated syscalls must stay unavailable at slot 0 when their
    feature is disabled (slot 0 is a valid feature_slot). */
 
 static void
-test_register_slot0( void ) {
-  fd_sbpf_syscalls_t _syscalls[ 1UL<<FD_SBPF_SYSCALLS_LG_SLOT_CNT ] = {0};
-  fd_sbpf_syscalls_t * syscalls = fd_sbpf_syscalls_join( fd_sbpf_syscalls_new( _syscalls ) );
-  FD_TEST( syscalls );
-
-  ulong sha512_key = (ulong)fd_murmur3_32( "sol_sha512", 10UL, 0U );
+test_syscall_set( void ) {
+  uint sha512_key     = fd_murmur3_32( "sol_sha512",      10UL, 0U );
+  uint alloc_free_key = fd_murmur3_32( "sol_alloc_free_", 15UL, 0U );
+  uint multi3_key     = fd_murmur3_32( "sol_multi3",      10UL, 0U );
+  FD_TEST( multi3_key==0xdb0f6d13U );
 
   fd_features_t features[1];
   fd_features_disable_all( features );
-  FD_TEST( fd_vm_syscall_register_slot( syscalls, 0UL, features, 0 )==FD_VM_SUCCESS );
-  FD_TEST( !fd_sbpf_syscalls_query( syscalls, sha512_key, NULL ) );
+  FD_TEST( fd_vm_syscall_set( 0UL, features, 0 )==(FD_SBPF_SYSCALL_BASE|FD_SBPF_SYSCALL_NODEPLOY) );
+  FD_TEST( !fd_vm_syscall_query( sha512_key, fd_vm_syscall_set( 0UL, features, 0 ) ) );
+  FD_TEST( !fd_vm_syscall_query( multi3_key, fd_vm_syscall_set( 0UL, features, 0 ) ) );
+  FD_TEST( !fd_vm_syscall_query( multi3_key, fd_vm_syscall_set( 0UL, features, 1 ) ) );
 
   features->enable_sha512_syscall = 0UL;
-  FD_TEST( fd_vm_syscall_register_slot( syscalls, 0UL, features, 0 )==FD_VM_SUCCESS );
-  FD_TEST( fd_sbpf_syscalls_query( syscalls, sha512_key, NULL ) );
+  FD_TEST( fd_vm_syscall_query( sha512_key, fd_vm_syscall_set( 0UL, features, 0 ) ) );
+  FD_TEST( !fd_vm_syscall_query( multi3_key, fd_vm_syscall_set( 0UL, features, 0 ) ) );
 
-  FD_TEST( fd_vm_syscall_register_all( syscalls, 0 )==FD_VM_SUCCESS );
-  FD_TEST( fd_sbpf_syscalls_query( syscalls, sha512_key, NULL ) );
+  features->enable_sol_multi3 = 0UL;
+  FD_TEST( fd_vm_syscall_query( multi3_key, fd_vm_syscall_set( 0UL, features, 0 ) ) );
+  FD_TEST( fd_vm_syscall_query( multi3_key, fd_vm_syscall_set( 0UL, features, 1 ) ) );
 
-  fd_sbpf_syscalls_delete( fd_sbpf_syscalls_leave( syscalls ) );
+  FD_TEST( fd_vm_syscall_set( 0UL, NULL, 0 )==FD_SBPF_SYSCALL_ALL );
+  FD_TEST(  fd_vm_syscall_query( alloc_free_key, fd_vm_syscall_set( 0UL, NULL, 0 ) ) );
+  FD_TEST( !fd_vm_syscall_query( alloc_free_key, fd_vm_syscall_set( 0UL, NULL, 1 ) ) );
+  FD_TEST(  fd_vm_syscall_query( multi3_key,     fd_vm_syscall_set( 0UL, NULL, 0 ) ) );
+  FD_TEST(  fd_vm_syscall_query( multi3_key,     fd_vm_syscall_set( 0UL, NULL, 1 ) ) );
+}
+
+static void
+test_vm_syscall_sol_multi3( fd_vm_t * vm ) {
+  ulong orig_cu = vm->cu;
+  ulong orig_reg[ FD_VM_REG_CNT ];
+  fd_memcpy( orig_reg, vm->reg, sizeof(orig_reg) );
+
+  static struct {
+    ulong a_lo, a_hi;
+    ulong b_lo, b_hi;
+    ulong exp_lo, exp_hi;
+  } const vectors[] = {
+    /* Zero */
+    { 0UL,                  0UL,                  0UL,                  0UL,                  0UL,                  0UL                  },
+    { 0UL,                  0UL,                  ULONG_MAX,            ULONG_MAX,            0UL,                  0UL                  },
+    { ULONG_MAX,            ULONG_MAX,            0UL,                  0UL,                  0UL,                  0UL                  },
+    /* One */
+    { 1UL,                  0UL,                  1UL,                  0UL,                  1UL,                  0UL                  },
+    { 1UL,                  0UL,                  ULONG_MAX,            ULONG_MAX,            ULONG_MAX,            ULONG_MAX            },
+    { ULONG_MAX,            ULONG_MAX,            1UL,                  0UL,                  ULONG_MAX,            ULONG_MAX            },
+    /* u64::MAX */
+    { ULONG_MAX,            0UL,                  ULONG_MAX,            0UL,                  1UL,                  0xfffffffffffffffeUL },
+    { ULONG_MAX,            0UL,                  2UL,                  0UL,                  0xfffffffffffffffeUL, 1UL                  },
+    /* 2^64 and 2^127 */
+    { 0UL,                  1UL,                  0UL,                  1UL,                  0UL,                  0UL                  },
+    { 0UL,                  0x8000000000000000UL, 1UL,                  0UL,                  0UL,                  0x8000000000000000UL },
+    { 0UL,                  0x8000000000000000UL, 2UL,                  0UL,                  0UL,                  0UL                  },
+    { 0UL,                  0x8000000000000000UL, 3UL,                  0UL,                  0UL,                  0x8000000000000000UL },
+    { 0UL,                  0x8000000000000000UL, 0UL,                  0x8000000000000000UL, 0UL,                  0UL                  },
+    /* u128::MAX */
+    { ULONG_MAX,            ULONG_MAX,            2UL,                  0UL,                  0xfffffffffffffffeUL, ULONG_MAX            },
+    { ULONG_MAX,            ULONG_MAX,            ULONG_MAX,            ULONG_MAX,            1UL,                  0UL                  },
+    /* Cross-limb without and with overflow */
+    { 0x0123456789abcdefUL, 0x0000000000000005UL, 0xfedcba9876543210UL, 0x0000000000000003UL, 0x2236d88fe5618cf0UL, 0xfedb6f319a203b5fUL },
+    { 0xfedcba9876543210UL, 0x0000000000000003UL, 0x0123456789abcdefUL, 0x0000000000000005UL, 0x2236d88fe5618cf0UL, 0xfedb6f319a203b5fUL },
+    { 0x1111111111111111UL, 0x2222222222222222UL, 0x3333333333333333UL, 0x4444444444444444UL, 0x2fc962fc962fc963UL, 0xa2b3c4d5e6f8091aUL },
+  };
+
+  for( ulong i=0UL; i<sizeof(vectors)/sizeof(vectors[0]); i++ ) {
+    ulong saved_cu = 12345UL;
+    vm->cu     = saved_cu;
+    vm->reg[0] = 0xdeadbeefcafebabeUL;
+    vm->reg[1] = vectors[i].a_lo;
+    vm->reg[2] = vectors[i].a_hi;
+    vm->reg[3] = vectors[i].b_lo;
+    vm->reg[4] = vectors[i].b_hi;
+    vm->reg[5] = 0x5555555555555555UL;
+    vm->reg[6] = 0x6666666666666666UL;
+    vm->reg[7] = 0x7777777777777777UL;
+    vm->reg[8] = 0x8888888888888888UL;
+    vm->reg[9] = 0x9999999999999999UL;
+    ulong saved_r10 = vm->reg[10];
+
+    int err = fd_vm_syscall_sol_multi3( vm, vm->reg[1], vm->reg[2], vm->reg[3], vm->reg[4], vm->reg[5] );
+    FD_TEST( err==FD_VM_SUCCESS );
+    FD_TEST( vm->reg[0]==vectors[i].exp_lo );
+    FD_TEST( vm->reg[2]==vectors[i].exp_hi );
+    /* All other registers and CU must remain unchanged */
+    FD_TEST( vm->reg[1]==vectors[i].a_lo );
+    FD_TEST( vm->reg[3]==vectors[i].b_lo );
+    FD_TEST( vm->reg[4]==vectors[i].b_hi );
+    FD_TEST( vm->reg[5]==0x5555555555555555UL );
+    FD_TEST( vm->reg[6]==0x6666666666666666UL );
+    FD_TEST( vm->reg[7]==0x7777777777777777UL );
+    FD_TEST( vm->reg[8]==0x8888888888888888UL );
+    FD_TEST( vm->reg[9]==0x9999999999999999UL );
+    FD_TEST( vm->reg[10]==saved_r10 );
+    FD_TEST( vm->cu==saved_cu );
+  }
+  vm->cu = orig_cu;
+  fd_memcpy( vm->reg, orig_reg, sizeof(orig_reg) );
+  FD_LOG_NOTICE(( "Passed test program (test_vm_syscall_sol_multi3)" ));
 }
 
 #define TEST_VM_U8_SLICE( _vaddr, _sz ) ((fd_vm_haddr_query_t){ .vaddr = (_vaddr), .align = FD_VM_ALIGN_RUST_U8,  .sz = (_sz), .is_slice = 1 })
@@ -466,16 +546,12 @@ main( int     argc,
       /* entry_pc                               */ 0UL,
       /* calldests                              */ NULL,
       /* sbpf_version                           */ TEST_VM_DEFAULT_SBPF_VERSION,
-      /* syscalls                               */ NULL,
       /* trace                                  */ NULL,
       /* sha                                    */ sha,
       /* mem_regions                            */ input_mem_regions,
       /* mem_regions_cnt                        */ (uint)mem_regions_cnt,
       /* mem_regions_accs                       */ NULL,
       /* is_deprecated                          */ 0,
-      /* direct mapping                         */ FD_FEATURE_ACTIVE_BANK( bank, account_data_direct_mapping ),
-      /* syscall_parameter_address_restrictions */ FD_FEATURE_ACTIVE_BANK( bank, syscall_parameter_address_restrictions ),
-      /* virtual_address_space_adjustments      */ FD_FEATURE_ACTIVE_BANK( bank, virtual_address_space_adjustments ),
       /* dump_syscall_to_pb                     */ 0,
       /* reg                                    */ (ulong[ FD_VM_REG_CNT ]){ 0 }
   );
@@ -483,36 +559,8 @@ main( int     argc,
   fd_vm_mem_init_full( vm );
 
   test_vm_syscall_sysvar_errors( vm );
+  test_vm_syscall_sol_multi3( vm );
 
-  /* Run relevant tests with and without direct mapping enabled */
-  test_vm_syscall_toggle_direct_mapping( vm, 0 ); /* disable direct mapping */
-
-  test_vm_syscall_sol_memset( "test_vm_syscall_sol_memset: memset at the heap region without offset",
-                              vm,
-                              FD_VM_MEM_MAP_HEAP_REGION_START,
-                              (ulong)&vm->heap[0],
-                              0UL,
-                              100UL,
-                              0UL, FD_VM_SUCCESS );
-
-  test_vm_syscall_sol_memset( "test_vm_syscall_sol_memset: memset at the heap region with offset",
-                              vm,
-                              FD_VM_MEM_MAP_HEAP_REGION_START + 10UL,
-                              (ulong)&vm->heap[10],
-                              0UL,
-                              100UL,
-                              0UL, FD_VM_SUCCESS );
-
-  // test we cannot memset at the rodata region
-  test_vm_syscall_sol_memset( "test_vm_syscall_sol_memset: memset at the rodata region",
-                              vm,
-                              FD_VM_MEM_MAP_PROGRAM_REGION_START,
-                              0UL,
-                              0UL,
-                              100UL,
-                              0UL, FD_VM_SYSCALL_ERR_SEGFAULT );
-
-  test_vm_syscall_toggle_direct_mapping( vm, 1 ); /* enable direct mapping */
 
   test_vm_syscall_sol_memset( "test_vm_syscall_sol_memset: memset at the heap region without offset",
                               vm,
@@ -566,68 +614,6 @@ main( int     argc,
   input_mem_regions[2].is_writable=1;
 
 
-  test_vm_syscall_toggle_direct_mapping( vm, 0 ); /* disable direct mapping */
-
-  test_vm_syscall_sol_memcpy( "test_vm_syscall_sol_memcpy: memcpy at the heap region",
-                              vm,
-                              FD_VM_MEM_MAP_HEAP_REGION_START,
-                              FD_VM_MEM_MAP_HEAP_REGION_START + 100UL,
-                              (ulong)&vm->heap[0],
-                              (ulong)&vm->heap[100],
-                              100UL,
-                              0UL, FD_VM_SUCCESS );
-
-  // test we can copy from ready only region to heap region
-  test_vm_syscall_sol_memcpy( "test_vm_syscall_sol_memcpy: memcpy from read only region to heap region",
-                              vm,
-                              FD_VM_MEM_MAP_PROGRAM_REGION_START,
-                              FD_VM_MEM_MAP_HEAP_REGION_START,
-                              (ulong)&vm->rodata[0],
-                              (ulong)&vm->heap[0],
-                              100UL,
-                              0UL, FD_VM_SUCCESS );
-
-  // test we cannot copy from heap region to read only region
-  test_vm_syscall_sol_memcpy( "test_vm_syscall_sol_memcpy: memcpy from heap region to read only region",
-                              vm,
-                              FD_VM_MEM_MAP_HEAP_REGION_START,
-                              FD_VM_MEM_MAP_PROGRAM_REGION_START,
-                              (ulong)&vm->heap[0],
-                              (ulong)&vm->rodata[0],
-                              100UL,
-                              0UL, FD_VM_SYSCALL_ERR_SEGFAULT );
-
-  // test we cannot copy more than the available size from the read-only region
-  test_vm_syscall_sol_memcpy( "test_vm_syscall_sol_memcpy: memcpy from read only region to heap region",
-                              vm,
-                              FD_VM_MEM_MAP_PROGRAM_REGION_START,
-                              FD_VM_MEM_MAP_HEAP_REGION_START,
-                              (ulong)&vm->rodata[0],
-                              (ulong)&vm->heap[0],
-                              rodata_sz + 1UL,
-                              0UL, FD_VM_SYSCALL_ERR_SEGFAULT );
-
-  // test we cannot copy overlapping regions in heap where src is before dst
-  test_vm_syscall_sol_memcpy( "test_vm_syscall_sol_memcpy: memcpy overlapping regions in heap - src before dst",
-                              vm,
-                              FD_VM_MEM_MAP_HEAP_REGION_START,
-                              FD_VM_MEM_MAP_HEAP_REGION_START + 10UL,
-                              (ulong)&vm->heap[0],
-                              (ulong)&vm->heap[10],
-                              100UL,
-                              0UL, FD_VM_SYSCALL_ERR_COPY_OVERLAPPING );
-
-  // test we cannot copy overlapping regions in heap where src is after dst
-  test_vm_syscall_sol_memcpy( "test_vm_syscall_sol_memcpy: memcpy overlapping regions in heap - src after dst",
-                              vm,
-                              FD_VM_MEM_MAP_HEAP_REGION_START + 10UL,
-                              FD_VM_MEM_MAP_HEAP_REGION_START,
-                              (ulong)&vm->heap[10],
-                              (ulong)&vm->heap[0],
-                              100UL,
-                              0UL, FD_VM_SYSCALL_ERR_COPY_OVERLAPPING );
-
-  test_vm_syscall_toggle_direct_mapping( vm, 1 ); /* enable direct mapping */
 
   test_vm_syscall_sol_memcpy( "test_vm_syscall_sol_memcpy: memcpy at the heap region",
                               vm,
@@ -725,49 +711,6 @@ main( int     argc,
                                 0UL, FD_VM_SYSCALL_ERR_COPY_OVERLAPPING );
 
 
-  test_vm_syscall_toggle_direct_mapping( vm, 0 ); /* disable direct mapping */
-
-  // test we can memmove from heap region to heap region
-  test_vm_syscall_sol_memmove( "test_vm_syscall_sol_memmove: memmove from heap region to heap region",
-                               vm,
-                               FD_VM_MEM_MAP_HEAP_REGION_START,
-                               FD_VM_MEM_MAP_HEAP_REGION_START + 100UL,
-                               (ulong)&vm->heap[0],
-                               (ulong)&vm->heap[100],
-                               100UL,
-                               0UL, FD_VM_SUCCESS );
-
-  // test we can memmove overlapping regions in heap
-  test_vm_syscall_sol_memmove( "test_vm_syscall_sol_memmove: memmove overlapping regions in heap",
-                               vm,
-                               FD_VM_MEM_MAP_HEAP_REGION_START,
-                               FD_VM_MEM_MAP_HEAP_REGION_START + 10UL,
-                               (ulong)&vm->heap[0],
-                               (ulong)&vm->heap[10],
-                               100UL,
-                               0UL, FD_VM_SUCCESS );
-
-  // test we can memmove from read only region to heap region
-  test_vm_syscall_sol_memmove( "test_vm_syscall_sol_memmove: memmove from read only region to heap region",
-                               vm,
-                               FD_VM_MEM_MAP_PROGRAM_REGION_START,
-                               FD_VM_MEM_MAP_HEAP_REGION_START,
-                               (ulong)&vm->rodata[0],
-                               (ulong)&vm->heap[0],
-                               100UL,
-                               0UL, FD_VM_SUCCESS );
-
-  // test we cannot memmove from heap region to read only region
-  test_vm_syscall_sol_memmove( "test_vm_syscall_sol_memmove: memmove from heap region to read only region",
-                               vm,
-                               FD_VM_MEM_MAP_HEAP_REGION_START,
-                               FD_VM_MEM_MAP_PROGRAM_REGION_START,
-                               (ulong)&vm->heap[0],
-                               (ulong)&vm->rodata[0],
-                               100UL,
-                               0UL, FD_VM_SYSCALL_ERR_SEGFAULT );
-
-  test_vm_syscall_toggle_direct_mapping( vm, 1 ); /* enable direct mapping */
 
   // test we can memmove from heap region to heap region
   test_vm_syscall_sol_memmove( "test_vm_syscall_sol_memmove: memmove from heap region to heap region",
@@ -1079,8 +1022,8 @@ main( int     argc,
   fd_sha256_delete( fd_sha256_leave( sha ) );
   fd_rng_delete   ( fd_rng_leave   ( rng ) );
 
-  dump_syscall_table();
-  test_register_slot0();
+  test_syscall_tbl();
+  test_syscall_set();
 
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();

@@ -2,22 +2,22 @@
 #include "fd_vm_base.h"
 #include "fd_vm_private.h"
 #include "test_vm_util.h"
+#include "../log_collector/fd_log_collector.h"
 #include "../runtime/fd_bank.h"
 #include "../../ballet/sbpf/fd_sbpf_instr.h"
 #include "../../ballet/sbpf/fd_sbpf_opcodes.h"
 #include "../../ballet/murmur3/fd_murmur3.h"
 #include <stdlib.h>  /* malloc */
+#include <string.h>  /* memcmp, strlen */
 
-static int
-accumulator_syscall( /**/            void *  _vm,
-                     /**/            ulong   arg0,
-                     /**/            ulong   arg1,
-                     /**/            ulong   arg2,
-                     /**/            ulong   arg3,
-                     /**/            ulong   arg4 ) {
-  fd_vm_t * vm = (fd_vm_t *)_vm;
-  vm->reg[0] = arg0 + arg1 + arg2 + arg3 + arg4;
-  return 0;
+static void
+expect_single_log( fd_log_collector_t const * log,
+                   char const *               expected ) {
+  FD_TEST( fd_log_collector_debug_len( log )==1UL );
+  uchar const * msg;
+  ulong         msg_sz;
+  fd_log_collector_debug_get( log, 0UL, &msg, &msg_sz );
+  FD_TEST( msg_sz==strlen( expected ) && 0==memcmp( msg, expected, msg_sz ) );
 }
 
 /* Returns the number of instructions executed */
@@ -29,7 +29,6 @@ test_program_exec( char *                   test_case_name,
                       ulong                 sbpf_version,
                       ulong const *         text,
                       ulong                 text_cnt,
-                      fd_sbpf_syscalls_t *  syscalls,
                       fd_exec_instr_ctx_t * instr_ctx ) {
 
   fd_sha256_t _sha[1];
@@ -53,16 +52,12 @@ test_program_exec( char *                   test_case_name,
       /* entry_pc                               */ 0UL,
       /* calldests                              */ NULL,
       /* sbpf_version                           */ sbpf_version,
-      /* syscalls                               */ syscalls,
       /* trace                                  */ NULL,
       /* sha                                    */ sha,
       /* mem_regions                            */ NULL,
       /* mem_regions_cnt                        */ 0UL,
       /* mem_regions_accs                       */ NULL,
       /* is_deprecated                          */ 0,
-      /* direct mapping                         */ FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, account_data_direct_mapping ),
-      /* syscall_parameter_address_restrictions */ FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, syscall_parameter_address_restrictions ),
-      /* virtual_address_space_adjustments      */ FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, virtual_address_space_adjustments ),
       /* dump_syscall_to_pb                     */ 0,
       /* reg                                    */ (ulong[ FD_VM_REG_CNT ]){ 0 }
   );
@@ -114,7 +109,6 @@ static int
 test_vm_validate( ulong                 sbpf_version,
                        ulong const *         text,
                        ulong                 text_cnt,
-                       fd_sbpf_syscalls_t *  syscalls,
                        fd_exec_instr_ctx_t * instr_ctx ) {
   fd_sha256_t _sha[1];
   fd_sha256_t * sha = fd_sha256_join( fd_sha256_new( _sha ) );
@@ -124,10 +118,7 @@ test_vm_validate( ulong                 sbpf_version,
   int ok = !!fd_vm_init(
       vm, instr_ctx, FD_VM_HEAP_DEFAULT, FD_VM_COMPUTE_UNIT_LIMIT,
       (uchar *)text, 8UL*text_cnt, text, text_cnt, 0UL, 8UL*text_cnt,
-      0UL, NULL, sbpf_version, syscalls, NULL, sha, NULL, 0UL, NULL, 0,
-      FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, account_data_direct_mapping ),
-      FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, syscall_parameter_address_restrictions ),
-      FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, virtual_address_space_adjustments ),
+      0UL, NULL, sbpf_version, NULL, sha, NULL, 0UL, NULL, 0,
       0, (ulong[ FD_VM_REG_CNT ]){ 0 } );
   FD_TEST( ok );
   vm->pc        = vm->entry_pc;
@@ -140,8 +131,7 @@ test_vm_validate( ulong                 sbpf_version,
 }
 
 static void
-test_stack_configuration( fd_sbpf_syscalls_t *  syscalls,
-                          fd_exec_instr_ctx_t * instr_ctx ) {
+test_stack_configuration( fd_exec_instr_ctx_t * instr_ctx ) {
   fd_sha256_t _sha[1];
   fd_sha256_t * sha = fd_sha256_join( fd_sha256_new( _sha ) );
   fd_vm_t _vm[1];
@@ -150,18 +140,13 @@ test_stack_configuration( fd_sbpf_syscalls_t *  syscalls,
 
   ulong versions[]    = { FD_SBPF_V0, FD_SBPF_V1, FD_SBPF_V2, FD_SBPF_V3 };
   ulong expected_sz[] = { FD_VM_STACK_FRAME_SZ, 0UL, 0UL, FD_VM_STACK_FRAME_SZ };
-  ulong expected_ct[] = { 2UL, 0UL, 0UL, 1UL };
 
   for( ulong i=0; i<4; i++ ) {
     FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, FD_VM_COMPUTE_UNIT_LIMIT,
         (uchar *)text, 8UL, text, 1UL, 0UL, 8UL, 0UL, NULL,
-        versions[i], syscalls, NULL, sha, NULL, 0UL, NULL, 0,
-        FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, account_data_direct_mapping ),
-        FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, syscall_parameter_address_restrictions ),
-        FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, virtual_address_space_adjustments ),
+        versions[i], NULL, sha, NULL, 0UL, NULL, 0,
         0, (ulong[ FD_VM_REG_CNT ]){ 0 } ) );
     FD_TEST( vm->stack_frame_sz==expected_sz[i] );
-    FD_TEST( vm->stack_push_frame_count==expected_ct[i] );
   }
 
   FD_LOG_NOTICE(( "%-20s PASS", "stack-frame-cfg" ));
@@ -184,15 +169,11 @@ lazy_exec( fd_vm_t *             vm,
            ulong const *         text,
            ulong                 text_cnt,
            int                   expected_err,
-           fd_sbpf_syscalls_t *  syscalls,
            fd_exec_instr_ctx_t * instr_ctx ) {
 
   FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, FD_VM_COMPUTE_UNIT_LIMIT,
       (uchar *)text, 8UL*text_cnt, text, text_cnt, 0UL, 8UL*text_cnt, 0UL, NULL,
-      sbpf_version, syscalls, NULL, sha, NULL, 0UL, NULL, 0,
-      FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, account_data_direct_mapping ),
-      FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, syscall_parameter_address_restrictions ),
-      FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, virtual_address_space_adjustments ),
+      sbpf_version, NULL, sha, NULL, 0UL, NULL, 0,
       0, (ulong[ FD_VM_REG_CNT ]){ 0 } ) );
 
   int err = fd_vm_validate( vm );
@@ -213,8 +194,7 @@ lazy_exec( fd_vm_t *             vm,
    returns, so the guest can allocate and read before writing. */
 
 static void
-test_lazy_heap_zeroing( fd_sbpf_syscalls_t *  syscalls,
-                        fd_exec_instr_ctx_t * instr_ctx ) {
+test_lazy_heap_zeroing( fd_exec_instr_ctx_t * instr_ctx ) {
 
   fd_sha256_t   _sha[1]; fd_sha256_t * sha = fd_sha256_join( fd_sha256_new( _sha ) );
   fd_vm_t       _vm [1]; fd_vm_t     * vm  = fd_vm_join   ( fd_vm_new   ( _vm  ) );
@@ -249,9 +229,9 @@ test_lazy_heap_zeroing( fd_sbpf_syscalls_t *  syscalls,
     fd_vm_instr( FD_SBPF_OP_EXIT,  0UL, 0UL, 0, 0U ),
   };
 
-  lazy_exec( vm, sha, "lazy-heap-dirty", FD_SBPF_V3, dirty, 6UL, FD_VM_SUCCESS, syscalls, instr_ctx );
-  FD_TEST( lazy_exec( vm, sha, "lazy-heap-read", FD_SBPF_V3, read, 5UL, FD_VM_SUCCESS, syscalls, instr_ctx )==0UL );
-  lazy_exec( vm, sha, "lazy-heap-oob", FD_SBPF_V3, oob, 5UL, FD_VM_ERR_EBPF_ACCESS_VIOLATION, syscalls, instr_ctx );
+  lazy_exec( vm, sha, "lazy-heap-dirty", FD_SBPF_V3, dirty, 6UL, FD_VM_SUCCESS, instr_ctx );
+  FD_TEST( lazy_exec( vm, sha, "lazy-heap-read", FD_SBPF_V3, read, 5UL, FD_VM_SUCCESS, instr_ctx )==0UL );
+  lazy_exec( vm, sha, "lazy-heap-oob", FD_SBPF_V3, oob, 5UL, FD_VM_ERR_EBPF_ACCESS_VIOLATION, instr_ctx );
 
   FD_LOG_NOTICE(( "%-20s PASS", "lazy-heap-zero" ));
 
@@ -260,8 +240,7 @@ test_lazy_heap_zeroing( fd_sbpf_syscalls_t *  syscalls,
 }
 
 static void
-test_lazy_stack_zeroing( fd_sbpf_syscalls_t *  syscalls,
-                         fd_exec_instr_ctx_t * instr_ctx ) {
+test_lazy_stack_zeroing( fd_exec_instr_ctx_t * instr_ctx ) {
 
   fd_sha256_t   _sha[1]; fd_sha256_t * sha = fd_sha256_join( fd_sha256_new( _sha ) );
   fd_vm_t       _vm [1]; fd_vm_t     * vm  = fd_vm_join   ( fd_vm_new   ( _vm  ) );
@@ -273,12 +252,9 @@ test_lazy_stack_zeroing( fd_sbpf_syscalls_t *  syscalls,
 # define TEST_LSZ_OFF (163840UL)
 
   static struct { char const * name; ulong ver; ulong delta; } const cases[] = {
-    /* V0 has stack frame gaps, so the virtual stack is twice the size of
-       the backing buffer and a buffer offset sits at twice the virtual
-       distance.  0x50000 has bit 0x1000 clear, so it is not in a gap. */
-    { "v0", FD_SBPF_V0, 2UL*TEST_LSZ_OFF - FD_VM_STACK_FRAME_SZ },
-    /* V3 has no gaps: virtual distance == buffer offset. */
-    { "v3", FD_SBPF_V3,      TEST_LSZ_OFF - FD_VM_STACK_FRAME_SZ },
+    /* Virtual distance == buffer offset. */
+    { "v0", FD_SBPF_V0, TEST_LSZ_OFF - FD_VM_STACK_FRAME_SZ },
+    { "v3", FD_SBPF_V3, TEST_LSZ_OFF - FD_VM_STACK_FRAME_SZ },
   };
 
   for( ulong i=0UL; i<2UL; i++ ) {
@@ -301,8 +277,8 @@ test_lazy_stack_zeroing( fd_sbpf_syscalls_t *  syscalls,
       fd_vm_instr( FD_SBPF_OP_EXIT,      0UL,  0UL, 0, 0U    ),
     };
 
-    lazy_exec( vm, sha, "lazy-stack-dirty", cases[i].ver, dirty, 5UL, FD_VM_SUCCESS, syscalls, instr_ctx );
-    FD_TEST( lazy_exec( vm, sha, "lazy-stack-read", cases[i].ver, read, 4UL, FD_VM_SUCCESS, syscalls, instr_ctx )==0UL );
+    lazy_exec( vm, sha, "lazy-stack-dirty", cases[i].ver, dirty, 5UL, FD_VM_SUCCESS, instr_ctx );
+    FD_TEST( lazy_exec( vm, sha, "lazy-stack-read", cases[i].ver, read, 4UL, FD_VM_SUCCESS, instr_ctx )==0UL );
 
     FD_LOG_NOTICE(( "%-20s PASS (%s)", "lazy-stack-zero", cases[i].name ));
   }
@@ -321,11 +297,357 @@ test_lazy_stack_zeroing( fd_sbpf_syscalls_t *  syscalls,
       fd_vm_instr( FD_SBPF_OP_EXIT,      0UL,  0UL, 0, 0U    ),
     };
     lazy_exec( vm, sha, "lazy-stack-oob", FD_SBPF_V3, oob, 4UL,
-               FD_VM_ERR_EBPF_STACK_ACCESS_VIOLATION, syscalls, instr_ctx );
+               FD_VM_ERR_EBPF_STACK_ACCESS_VIOLATION, instr_ctx );
     FD_LOG_NOTICE(( "%-20s PASS", "lazy-stack-oob" ));
   }
 
 # undef TEST_LSZ_OFF
+}
+
+static void
+assert_trace_notrace_eq( char const *          name,
+                         ulong                 sbpf_version,
+                         ulong                 cu_limit,
+                         ulong const *         text,
+                         ulong                 text_cnt,
+                         ulong const *         calldests,
+                         int                   expected_err,
+                         ulong                 expected_r0,
+                         fd_exec_instr_ctx_t * instr_ctx ) {
+  fd_sha256_t _sha1[1]; fd_sha256_t * sha1 = fd_sha256_join( fd_sha256_new( _sha1 ) );
+  fd_sha256_t _sha2[1]; fd_sha256_t * sha2 = fd_sha256_join( fd_sha256_new( _sha2 ) );
+  fd_vm_t     _vm1 [1]; fd_vm_t     * vm1  = fd_vm_join    ( fd_vm_new    ( _vm1  ) );
+  fd_vm_t     _vm2 [1]; fd_vm_t     * vm2  = fd_vm_join    ( fd_vm_new    ( _vm2  ) );
+
+  static uchar trace_mem[ 65536 ] __attribute__((aligned(8)));
+  fd_vm_trace_t * trace = fd_vm_trace_join( fd_vm_trace_new( trace_mem, 256UL ) );
+  FD_TEST( trace );
+
+  ulong init_reg[ FD_VM_REG_CNT ] = { 0, 0x11UL, 0x22UL, 0x33UL, 0x44UL, 0x55UL, 0, 0, 0, 0, 0 };
+
+  FD_TEST( fd_vm_init( vm1, instr_ctx, FD_VM_HEAP_DEFAULT, cu_limit,
+                       (uchar const *)text, 8UL*text_cnt, text, text_cnt, 0UL, 8UL*text_cnt,
+                       0UL, calldests, sbpf_version, NULL, sha1,
+                       NULL, 0U, NULL, 0, 0, init_reg ) );
+  int err1 = fd_vm_exec( vm1 );
+  test_vm_clear_txn_ctx_err( instr_ctx->txn_out );
+
+  FD_TEST( fd_vm_init( vm2, instr_ctx, FD_VM_HEAP_DEFAULT, cu_limit,
+                       (uchar const *)text, 8UL*text_cnt, text, text_cnt, 0UL, 8UL*text_cnt,
+                       0UL, calldests, sbpf_version, trace, sha2,
+                       NULL, 0U, NULL, 0, 0, init_reg ) );
+  int err2 = fd_vm_exec( vm2 );
+  test_vm_clear_txn_ctx_err( instr_ctx->txn_out );
+
+  if( FD_UNLIKELY( err1 != expected_err || err1 != err2 ) ) {
+    FD_LOG_ERR(( "%s: err1=%i err2=%i expected=%i", name, err1, err2, expected_err ));
+  }
+  FD_TEST( vm1->pc == vm2->pc );
+  FD_TEST( vm1->ic == vm2->ic );
+  FD_TEST( vm1->cu == vm2->cu );
+  for( ulong r=0UL; r<FD_VM_REG_CNT; r++ ) {
+    FD_TEST( vm1->reg[r] == vm2->reg[r] );
+  }
+  if( expected_err == FD_VM_SUCCESS ) {
+    FD_TEST( vm1->reg[0] == expected_r0 );
+  }
+  FD_TEST( fd_vm_trace_event_sz( trace ) > 0UL );
+  fd_vm_trace_delete( fd_vm_trace_leave( trace ) );
+}
+
+static void
+test_trace_notrace_parity( fd_exec_instr_ctx_t * instr_ctx ) {
+  /* 1. Multi-LDDW basic block + untaken/taken branches + negative SIMM/OFFSET + high src_reg (r8..r10) */
+  ulong prog_lddw_branch[] = {
+    fd_vm_instr( FD_SBPF_OP_LDDW,      8UL,  0UL,   0, 0x9abcdef0U ), /* ic=1, pc=0..1 */
+    fd_vm_instr( FD_SBPF_OP_ADDL_IMM,  0UL,  0UL,   0, 0x12345678U ),
+    fd_vm_instr( FD_SBPF_OP_LDDW,      9UL,  0UL,   0, 0x00000010U ), /* ic=2, pc=2..3 */
+    fd_vm_instr( FD_SBPF_OP_ADDL_IMM,  0UL,  0UL,   0, 0x00000000U ),
+    fd_vm_instr( FD_SBPF_OP_STXDW,    10UL,  8UL, -16, 0U          ), /* src=r8 (high nibble) */
+    fd_vm_instr( FD_SBPF_OP_LDXDW,     2UL, 10UL, -16, 0U          ), /* src=r10, neg offset */
+    fd_vm_instr( FD_SBPF_OP_JEQ_IMM,   9UL,  0UL,   2, 0x99U       ), /* untaken branch */
+    fd_vm_instr( FD_SBPF_OP_ADD64_IMM, 2UL,  0UL,   0, (uint)-10   ), /* negative SIMM */
+    fd_vm_instr( FD_SBPF_OP_JEQ_IMM,   9UL,  0UL,   1, 0x10U       ), /* taken branch -> skips next */
+    fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 2UL,  0UL,   0, 0U          ),
+    fd_vm_instr( FD_SBPF_OP_MOV64_REG, 0UL,  2UL,   0, 0U          ),
+    fd_vm_instr( FD_SBPF_OP_EXIT,      0UL,  0UL,   0, 0U          ),
+  };
+  ulong exp_val = 0x123456789abcdef0UL - 10UL;
+  assert_trace_notrace_eq( "parity-lddw-branch-v0", FD_SBPF_V0, 100UL, prog_lddw_branch,
+                           sizeof(prog_lddw_branch)/sizeof(ulong), NULL, FD_VM_SUCCESS, exp_val, instr_ctx );
+  assert_trace_notrace_eq( "parity-lddw-branch-v3", FD_SBPF_V3, 100UL, prog_lddw_branch,
+                           sizeof(prog_lddw_branch)/sizeof(ulong), NULL, FD_VM_SUCCESS, exp_val, instr_ctx );
+
+  /* 2. Local CALL_IMM (fd_pchash_inverse) + shadow stack r6..r10 save/restore + syscall */
+  uint stack_height_hash = fd_murmur3_32( "sol_get_stack_height", 20UL, 0U );
+  ulong prog_call[] = {
+    fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 6UL, 0UL, 0, 777U              ),
+    fd_vm_instr( FD_SBPF_OP_CALL_IMM,  0UL, 0UL, 0, fd_pchash( 4U )   ), /* local call -> pc=4 */
+    fd_vm_instr( FD_SBPF_OP_ADD64_REG, 0UL, 6UL, 0, 0U                ), /* r6 must be restored to 777 */
+    fd_vm_instr( FD_SBPF_OP_EXIT,      0UL, 0UL, 0, 0U                ),
+    /* pc=4: helper clobbers r6, calls sol_get_stack_height, returns */
+    fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 6UL, 0UL, 0, 999U              ),
+    fd_vm_instr( FD_SBPF_OP_CALL_IMM,  0UL, 0UL, 0, stack_height_hash ),
+    fd_vm_instr( FD_SBPF_OP_EXIT,      0UL, 0UL, 0, 0U                ),
+  };
+  uchar calldests_mem[ 128 ] __attribute__((aligned(16)));
+  FD_TEST( fd_sbpf_calldests_footprint( sizeof(prog_call)/sizeof(ulong) ) <= sizeof(calldests_mem) );
+  ulong * calldests = fd_sbpf_calldests_join( fd_sbpf_calldests_new( calldests_mem, sizeof(prog_call)/sizeof(ulong) ) );
+  FD_TEST( calldests );
+  fd_sbpf_calldests_insert( calldests, 4UL );
+  assert_trace_notrace_eq( "parity-call-pchash", FD_SBPF_V0, 200UL, prog_call,
+                           sizeof(prog_call)/sizeof(ulong), calldests,
+                           FD_VM_SUCCESS, instr_ctx->runtime->instr.stack_sz + 777UL, instr_ctx );
+  fd_sbpf_calldests_delete( fd_sbpf_calldests_leave( calldests ) );
+
+  /* 3. Exact CU exhaustion and fault IC/CU accounting after multi-word LDDWs */
+  assert_trace_notrace_eq( "parity-lddw-sigcost", FD_SBPF_V0, 5UL, prog_lddw_branch,
+                           sizeof(prog_lddw_branch)/sizeof(ulong), NULL,
+                           FD_VM_ERR_EBPF_EXCEEDED_MAX_INSTRUCTIONS, 0UL, instr_ctx );
+
+  ulong prog_lddw_div0[] = {
+    fd_vm_instr( FD_SBPF_OP_LDDW,      1UL, 0UL, 0, 100U ),
+    fd_vm_instr( FD_SBPF_OP_ADDL_IMM,  0UL, 0UL, 0,   0U ),
+    fd_vm_instr( FD_SBPF_OP_LDDW,      2UL, 0UL, 0,   0U ),
+    fd_vm_instr( FD_SBPF_OP_ADDL_IMM,  0UL, 0UL, 0,   0U ),
+    fd_vm_instr( FD_SBPF_OP_DIV64_REG, 1UL, 2UL, 0,   0U ), /* sigfpe at pc=4, ic=3 */
+    fd_vm_instr( FD_SBPF_OP_EXIT,      0UL, 0UL, 0,   0U ),
+  };
+  assert_trace_notrace_eq( "parity-lddw-sigfpe", FD_SBPF_V0, 20UL, prog_lddw_div0,
+                           sizeof(prog_lddw_div0)/sizeof(ulong), NULL,
+                           FD_VM_ERR_EBPF_DIVIDE_BY_ZERO, 0UL, instr_ctx );
+
+  FD_LOG_NOTICE(( "%-20s PASS", "trace-notrace-eq" ));
+}
+
+static void
+test_input_region_lookup( fd_exec_instr_ctx_t * instr_ctx ) {
+  fd_sha256_t _sha[1]; fd_sha256_t * sha = fd_sha256_join( fd_sha256_new( _sha ) );
+  fd_vm_t     _vm [1]; fd_vm_t     * vm  = fd_vm_join    ( fd_vm_new    ( _vm  ) );
+  FD_TEST( vm );
+
+  uchar buf0[ 32 ]   __attribute__((aligned(8)));
+  uchar buf1[ 32 ]   __attribute__((aligned(8)));
+  uchar buf2[ 32 ]   __attribute__((aligned(8)));
+  uchar buf3[ 1024 ] __attribute__((aligned(8)));
+  uchar buf4[ 24 ]   __attribute__((aligned(8)));
+  fd_memset( buf0, 0x11, sizeof(buf0) );
+  fd_memset( buf1, 0x22, sizeof(buf1) );
+  fd_memset( buf2, 0x33, sizeof(buf2) );
+  fd_memset( buf3, 0x44, 16UL );
+  fd_memset( buf3 + 16UL, 0xEE, sizeof(buf3) - 16UL ); /* dirty bytes beyond initial region_sz */
+  fd_memset( buf4, 0x55, sizeof(buf4) );
+
+  uchar touched0 = 0U, touched1 = 0U, touched2 = 0U;
+  fd_acc_t resizable_acc[1];
+  fd_memset( resizable_acc, 0, sizeof(resizable_acc) );
+  resizable_acc->data     = buf3;
+  resizable_acc->data_len = 16UL;
+
+  fd_vm_acc_region_meta_t arm[3];
+  fd_memset( arm, 0, sizeof(arm) );
+  arm[0].touched = &touched0;
+  arm[1].touched = &touched1;
+  arm[2].acc     = resizable_acc;
+  arm[2].touched = &touched2;
+
+  fd_vm_input_region_t regs[5] = {
+    /* 0: writable untouched account */
+    { .vaddr_offset =    0UL, .haddr = (ulong)buf0, .region_sz = 32U, .address_space_reserved =   32UL, .is_writable = 1U, .acc_region_meta_idx = 0UL       },
+    /* 1: read-only account contiguous with region 0 */
+    { .vaddr_offset =   32UL, .haddr = (ulong)buf1, .region_sz = 32U, .address_space_reserved =   32UL, .is_writable = 0U, .acc_region_meta_idx = 1UL       },
+    /* 2: zero-length region */
+    { .vaddr_offset =   64UL, .haddr = (ulong)buf2, .region_sz =  0U, .address_space_reserved =   32UL, .is_writable = 1U, .acc_region_meta_idx = ULONG_MAX },
+    /* 3: resizable writable account */
+    { .vaddr_offset =   96UL, .haddr = (ulong)buf3, .region_sz = 16U, .address_space_reserved = 1024UL, .is_writable = 1U, .acc_region_meta_idx = 2UL       },
+    /* 4: trailing instruction-data region (exercises O(1) tail fast-path) */
+    { .vaddr_offset = 1120UL, .haddr = (ulong)buf4, .region_sz = 24U, .address_space_reserved =   24UL, .is_writable = 0U, .acc_region_meta_idx = ULONG_MAX },
+  };
+
+  ulong init_reg[ FD_VM_REG_CNT ] = { 0UL, FD_VM_MEM_MAP_INPUT_REGION_START, 0 };
+
+  /* 1. Cache hits, backward offsets, and the first write to an untouched
+        account after a load has cached its mapping. */
+  {
+    ulong prog[] = {
+      fd_vm_instr( FD_SBPF_OP_LDXDW,     2UL, 1UL,    0, 0U          ), /* r0 cold miss -> warms slot 4 */
+      fd_vm_instr( FD_SBPF_OP_LDXDW,     3UL, 1UL, 1120, 0U          ), /* r4 tail fast-path -> voff[4]=1120 */
+      fd_vm_instr( FD_SBPF_OP_LDXDW,     3UL, 1UL, 1128, 0U          ), /* r4 cache hit at a different offset */
+      fd_vm_instr( FD_SBPF_OP_LDXDW,     4UL, 1UL,    8, 0U          ), /* r0 < 1120 wraparound miss -> prev_idx hit */
+      fd_vm_instr( FD_SBPF_OP_LDXDW,     5UL, 1UL,   40, 0U          ), /* r1 miss -> cur_idx+1 hit, voff[4]=32 */
+      fd_vm_instr( FD_SBPF_OP_LDXDW,     4UL, 1UL,    8, 0U          ), /* cache untouched r0 again; stores stay gated */
+      fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 6UL, 0UL,    0, 0x12345678U ),
+      fd_vm_instr( FD_SBPF_OP_STXDW,     1UL, 6UL,   16, 0U          ), /* r0 first ST: slow path sets touched0=1, st_sz[4]=32 */
+      fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 6UL, 0UL,    0, 0x76543210U ),
+      fd_vm_instr( FD_SBPF_OP_STXDW,     1UL, 6UL,   24, 0U          ), /* r0 second ST: inline TLB hit */
+      fd_vm_instr( FD_SBPF_OP_MOV64_REG, 0UL, 2UL,    0, 0U          ),
+      fd_vm_instr( FD_SBPF_OP_XOR64_REG, 0UL, 3UL,    0, 0U          ),
+      fd_vm_instr( FD_SBPF_OP_XOR64_REG, 0UL, 4UL,    0, 0U          ),
+      fd_vm_instr( FD_SBPF_OP_XOR64_REG, 0UL, 5UL,    0, 0U          ),
+      fd_vm_instr( FD_SBPF_OP_EXIT,      0UL, 0UL,    0, 0U          ),
+    };
+    FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 100UL,
+                         (uchar const *)prog, sizeof(prog), prog, sizeof(prog)/8UL, 0UL, sizeof(prog),
+                         0UL, NULL, FD_SBPF_V3, NULL, sha,
+                         regs, 5U, arm, 0, 0, init_reg ) );
+    FD_TEST( vm->region_ld_sz[ FD_VM_INPUT_REGION ] == 0U );
+    FD_TEST( vm->region_st_sz[ FD_VM_INPUT_REGION ] == 0U );
+    FD_TEST( fd_vm_exec( vm ) == FD_VM_SUCCESS );
+    ulong exp_xor = 0x1111111111111111UL ^ 0x5555555555555555UL ^ 0x1111111111111111UL ^ 0x2222222222222222UL;
+    FD_TEST( vm->reg[0] == exp_xor );
+    FD_TEST( touched0 == 1U && touched1 == 0U );
+    FD_TEST( vm->region_voff [ FD_VM_INPUT_REGION ] == 0U  );
+    FD_TEST( vm->region_st_sz[ FD_VM_INPUT_REGION ] == 32U );
+    FD_TEST( FD_LOAD( ulong, buf0 + 16UL ) == 0x12345678UL );
+    FD_TEST( FD_LOAD( ulong, buf0 + 24UL ) == 0x76543210UL );
+  }
+
+  /* 2. Read-only region: LD warms region_ld_sz[4], subsequent ST still faults */
+  for( int immediate=0; immediate<2; immediate++ ) {
+    ulong prog_ro_st[] = {
+      fd_vm_instr( FD_SBPF_OP_LDXDW, 2UL, 1UL, 32, 0U ), /* warms r1 in slot 4 */
+      fd_vm_instr( immediate ? FD_SBPF_OP_STDW : FD_SBPF_OP_STXDW, 1UL, 2UL, 32, 0U ), /* must fault */
+      fd_vm_instr( FD_SBPF_OP_EXIT,  0UL, 0UL,  0, 0U ),
+    };
+    FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 100UL,
+                         (uchar const *)prog_ro_st, sizeof(prog_ro_st), prog_ro_st, 3UL, 0UL, sizeof(prog_ro_st),
+                         0UL, NULL, FD_SBPF_V3, NULL, sha,
+                         regs, 5U, arm, 0, 0, init_reg ) );
+    FD_TEST( fd_vm_exec( vm ) == FD_VM_ERR_EBPF_ACCESS_VIOLATION );
+    FD_TEST( touched1 == 0U );
+    test_vm_clear_txn_ctx_err( instr_ctx->txn_out );
+  }
+
+  /* 3. Cross-region straddle (r0 [28..32) into contiguous r1 [32..36)) and zero-len r2 must fault */
+  {
+    ulong prog_straddle[] = {
+      fd_vm_instr( FD_SBPF_OP_LDXDW, 0UL, 1UL, 28, 0U ),
+      fd_vm_instr( FD_SBPF_OP_EXIT,  0UL, 0UL,  0, 0U ),
+    };
+    FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 100UL,
+                         (uchar const *)prog_straddle, sizeof(prog_straddle), prog_straddle, 2UL, 0UL, sizeof(prog_straddle),
+                         0UL, NULL, FD_SBPF_V3, NULL, sha,
+                         regs, 5U, arm, 0, 0, init_reg ) );
+    FD_TEST( fd_vm_exec( vm ) == FD_VM_ERR_EBPF_ACCESS_VIOLATION );
+    test_vm_clear_txn_ctx_err( instr_ctx->txn_out );
+
+    ulong prog_zerolen[] = {
+      fd_vm_instr( FD_SBPF_OP_LDXB, 0UL, 1UL, 64, 0U ),
+      fd_vm_instr( FD_SBPF_OP_EXIT, 0UL, 0UL,  0, 0U ),
+    };
+    FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 100UL,
+                         (uchar const *)prog_zerolen, sizeof(prog_zerolen), prog_zerolen, 2UL, 0UL, sizeof(prog_zerolen),
+                         0UL, NULL, FD_SBPF_V3, NULL, sha,
+                         regs, 5U, arm, 0, 0, init_reg ) );
+    FD_TEST( fd_vm_exec( vm ) == FD_VM_ERR_EBPF_ACCESS_VIOLATION );
+    test_vm_clear_txn_ctx_err( instr_ctx->txn_out );
+  }
+
+  /* 4. OOB write auto-resize on r3 updates region_sz, zeroes gap, sets touched2=1, and refreshes TLB */
+  {
+    instr_ctx->txn_out->details.accounts_resize_delta = 0L;
+    ulong prog_resize[] = {
+      fd_vm_instr( FD_SBPF_OP_LDXDW,     2UL, 1UL,  96,     0U          ), /* warms r3 with old sz=16 */
+      fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 3UL, 0UL,   0,     0x42424242U ),
+      fd_vm_instr( FD_SBPF_OP_STXDW,     1UL, 3UL,  96 + 24, 0U         ), /* OOB write -> auto-resizes r3 to 1024 */
+      fd_vm_instr( FD_SBPF_OP_LDXDW,     0UL, 1UL,  96 + 16, 0U         ), /* zeroed gap [16..24) must read 0 */
+      fd_vm_instr( FD_SBPF_OP_LDXDW,     4UL, 1UL,  96 + 24, 0U         ), /* written word hits refreshed TLB */
+      fd_vm_instr( FD_SBPF_OP_ADD64_REG, 0UL, 4UL,   0,      0U         ),
+      fd_vm_instr( FD_SBPF_OP_EXIT,      0UL, 0UL,   0,      0U         ),
+    };
+    FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 100UL,
+                         (uchar const *)prog_resize, sizeof(prog_resize), prog_resize, 7UL, 0UL, sizeof(prog_resize),
+                         0UL, NULL, FD_SBPF_V3, NULL, sha,
+                         regs, 5U, arm, 0, 0, init_reg ) );
+    FD_TEST( fd_vm_exec( vm ) == FD_VM_SUCCESS );
+    FD_TEST( vm->reg[0] == 0x42424242UL );
+    FD_TEST( touched2 == 1U );
+    FD_TEST( resizable_acc->data_len == 1024UL );
+    FD_TEST( regs[3].region_sz == 1024U );
+    FD_TEST( vm->region_voff [ FD_VM_INPUT_REGION ] == 96U );
+    FD_TEST( vm->region_haddr[ FD_VM_INPUT_REGION ] == (ulong)buf3 - 96UL );
+    FD_TEST( vm->region_ld_sz[ FD_VM_INPUT_REGION ] == 1024U );
+    FD_TEST( vm->region_st_sz[ FD_VM_INPUT_REGION ] == 1024U );
+    /* Syscall fd_vm_mem_haddr fast-path hits slot 4 for r3 and falls back for r1 */
+    FD_TEST( fd_vm_mem_haddr( vm, FD_VM_MEM_MAP_INPUT_REGION_START + 96UL + 24UL, 8UL, vm->region_haddr, vm->region_ld_sz, 0, 0UL ) == (ulong)buf3 + 24UL );
+    FD_TEST( fd_vm_mem_haddr( vm, FD_VM_MEM_MAP_INPUT_REGION_START + 32UL +  8UL, 8UL, vm->region_haddr, vm->region_ld_sz, 0, 0UL ) == (ulong)buf1 +  8UL );
+    /* r1 is now cached in slot 4 as read-only: st_sz[4]==0 must reject writes (including sz==0) */
+    FD_TEST( vm->region_st_sz[ FD_VM_INPUT_REGION ] == 0U );
+    FD_TEST( fd_vm_mem_haddr( vm, FD_VM_MEM_MAP_INPUT_REGION_START + 32UL,        8UL, vm->region_haddr, vm->region_st_sz, 1, 0UL ) == 0UL );
+    FD_TEST( fd_vm_mem_haddr( vm, FD_VM_MEM_MAP_INPUT_REGION_START + 32UL,        0UL, vm->region_haddr, vm->region_st_sz, 1, 0UL ) == 0UL );
+    instr_ctx->txn_out->details.accounts_resize_delta = 0L;
+  }
+
+  /* 5. Unmapped high regions (_region >= 5) fault cleanly without OOB reading region_voff[5] */
+  {
+    ulong hi_addrs[] = { 0x500000000UL, 0xfffffffffffffff8UL };
+    for( ulong i=0UL; i<2UL; i++ ) {
+      ulong hi_reg[ FD_VM_REG_CNT ] = { 0UL, hi_addrs[i], 0 };
+      ulong prog_hi_ld[] = { fd_vm_instr( FD_SBPF_OP_LDXDW, 0UL, 1UL, 0, 0U ), fd_vm_instr( FD_SBPF_OP_EXIT, 0UL, 0UL, 0, 0U ) };
+      ulong prog_hi_st[] = { fd_vm_instr( FD_SBPF_OP_STXDW, 1UL, 0UL, 0, 0U ), fd_vm_instr( FD_SBPF_OP_EXIT, 0UL, 0UL, 0, 0U ) };
+      FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 100UL,
+                           (uchar const *)prog_hi_ld, 16UL, prog_hi_ld, 2UL, 0UL, 16UL,
+                           0UL, NULL, FD_SBPF_V3, NULL, sha,
+                           regs, 5U, arm, 0, 0, hi_reg ) );
+      FD_TEST( fd_vm_exec( vm ) == FD_VM_ERR_EBPF_ACCESS_VIOLATION );
+      test_vm_clear_txn_ctx_err( instr_ctx->txn_out );
+
+      FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 100UL,
+                           (uchar const *)prog_hi_st, 16UL, prog_hi_st, 2UL, 0UL, 16UL,
+                           0UL, NULL, FD_SBPF_V3, NULL, sha,
+                           regs, 5U, arm, 0, 0, hi_reg ) );
+      FD_TEST( fd_vm_exec( vm ) == FD_VM_ERR_EBPF_ACCESS_VIOLATION );
+      test_vm_clear_txn_ctx_err( instr_ctx->txn_out );
+    }
+  }
+
+  /* 6. Reusing a VM with no input regions clears a populated mapping. */
+  {
+    ulong prog_warm[] = {
+      fd_vm_instr( FD_SBPF_OP_STXDW, 1UL, 0UL, 96, 0U ),
+      fd_vm_instr( FD_SBPF_OP_EXIT,  0UL, 0UL,  0, 0U ),
+    };
+    FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 100UL,
+                         (uchar const *)prog_warm, sizeof(prog_warm), prog_warm, sizeof(prog_warm)/8UL, 0UL, sizeof(prog_warm),
+                         0UL, NULL, FD_SBPF_V3, NULL, sha,
+                         regs, 5U, arm, 0, 0, init_reg ) );
+    FD_TEST( fd_vm_exec( vm ) == FD_VM_SUCCESS );
+    FD_TEST( vm->region_voff [ FD_VM_INPUT_REGION ] == 96U   );
+    FD_TEST( vm->region_haddr[ FD_VM_INPUT_REGION ] != 0UL   );
+    FD_TEST( vm->region_ld_sz[ FD_VM_INPUT_REGION ] == 1024U );
+    FD_TEST( vm->region_st_sz[ FD_VM_INPUT_REGION ] == 1024U );
+
+    for( int is_store=0; is_store<2; is_store++ ) {
+      if( is_store ) {
+        /* Re-warm before testing zero-region store fault as well. */
+        FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 100UL,
+                             (uchar const *)prog_warm, sizeof(prog_warm), prog_warm, sizeof(prog_warm)/8UL, 0UL, sizeof(prog_warm),
+                             0UL, NULL, FD_SBPF_V3, NULL, sha,
+                             regs, 5U, arm, 0, 0, init_reg ) );
+        FD_TEST( fd_vm_exec( vm ) == FD_VM_SUCCESS );
+        FD_TEST( vm->region_ld_sz[ FD_VM_INPUT_REGION ] == 1024U );
+        FD_TEST( vm->region_st_sz[ FD_VM_INPUT_REGION ] == 1024U );
+      }
+
+      ulong prog[] = {
+        is_store ? fd_vm_instr( FD_SBPF_OP_STXDW, 1UL, 0UL, 96, 0U )
+                 : fd_vm_instr( FD_SBPF_OP_LDXDW, 0UL, 1UL, 96, 0U ),
+        fd_vm_instr( FD_SBPF_OP_EXIT, 0UL, 0UL, 0, 0U ),
+      };
+      FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 100UL,
+                           (uchar const *)prog, sizeof(prog), prog, sizeof(prog)/8UL, 0UL, sizeof(prog),
+                           0UL, NULL, FD_SBPF_V3, NULL, sha,
+                           NULL, 0U, NULL, 0, 0, init_reg ) );
+      FD_TEST( vm->region_voff [ FD_VM_INPUT_REGION ] == 0U  );
+      FD_TEST( vm->region_haddr[ FD_VM_INPUT_REGION ] == 0UL );
+      FD_TEST( vm->region_ld_sz[ FD_VM_INPUT_REGION ] == 0U  );
+      FD_TEST( vm->region_st_sz[ FD_VM_INPUT_REGION ] == 0U  );
+      FD_TEST( fd_vm_exec( vm ) == FD_VM_ERR_EBPF_ACCESS_VIOLATION );
+      test_vm_clear_txn_ctx_err( instr_ctx->txn_out );
+    }
+  }
+
+  FD_LOG_NOTICE(( "%-20s PASS", "input-tlb-lookup" ));
 }
 
 static void
@@ -483,16 +805,12 @@ test_0cu_exit( fd_runtime_t * runtime ) {
       /* entry_pc                               */ 0UL,
       /* calldests                              */ NULL,
       /* sbpf_version                           */ TEST_VM_DEFAULT_SBPF_VERSION,
-      /* syscalls                               */ NULL,
       /* trace                                  */ NULL,
       /* sha                                    */ sha,
       /* mem_regions                            */ NULL,
       /* mem_regions_cnt                        */ 0UL,
       /* mem_regions_accs                       */ NULL,
       /* is_deprecated                          */ 0,
-      /* direct mapping                         */ FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, account_data_direct_mapping ),
-      /* syscall_parameter_address_restrictions */ FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, syscall_parameter_address_restrictions ),
-      /* virtual_address_space_adjustments      */ FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, virtual_address_space_adjustments ),
       /* dump_syscall_to_pb                     */ 0,
       /* reg                                    */ (ulong[ FD_VM_REG_CNT ]){ 0 }
   );
@@ -518,16 +836,12 @@ test_0cu_exit( fd_runtime_t * runtime ) {
       /* entry_pc                               */ 0UL,
       /* calldests                              */ NULL,
       /* sbpf_version                           */ TEST_VM_DEFAULT_SBPF_VERSION,
-      /* syscalls                               */ NULL,
       /* trace                                  */ NULL,
       /* sha                                    */ sha,
       /* mem_regions                            */ NULL,
       /* mem_regions_cnt                        */ 0UL,
       /* mem_regions_accs                       */ NULL,
       /* is_deprecated                          */ 0,
-      /* direct mapping                         */ FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, account_data_direct_mapping ),
-      /* syscall_parameter_address_restrictions */ FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, syscall_parameter_address_restrictions ),
-      /* virtual_address_space_adjustments      */ FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, virtual_address_space_adjustments ),
       /* dump_syscall_to_pb                     */ 0,
       /* reg                                    */ (ulong[ FD_VM_REG_CNT ]){ 0 }
   );
@@ -571,8 +885,7 @@ build_lddw_block( ulong * text,
      of remaining CU fail early, instead of scanning to the end. */
 
 static void
-test_block_text_limit( fd_sbpf_syscalls_t *  syscalls,
-                       fd_exec_instr_ctx_t * instr_ctx ) {
+test_block_text_limit( fd_exec_instr_ctx_t * instr_ctx ) {
   static ulong text[ 65536 ];
   ulong        ver      = TEST_VM_DEFAULT_SBPF_VERSION;
   ulong        text_cnt = 0UL;
@@ -582,37 +895,215 @@ test_block_text_limit( fd_sbpf_syscalls_t *  syscalls,
      when the CU budget is the maximum FD_VM_COMPUTE_UNIT_LIMIT. */
 
   text_cnt = build_alu_block( text, 4999UL ); /* 5000 instructions */
-  test_program_exec( "btl-fits",     0UL, FD_VM_SUCCESS, 5001UL,                   ver, text, text_cnt, syscalls, instr_ctx );
-  test_program_exec( "btl-fits-max", 0UL, FD_VM_SUCCESS, FD_VM_COMPUTE_UNIT_LIMIT, ver, text, text_cnt, syscalls, instr_ctx );
+  test_program_exec( "btl-fits",     0UL, FD_VM_SUCCESS, 5001UL,                   ver, text, text_cnt, instr_ctx );
+  test_program_exec( "btl-fits-max", 0UL, FD_VM_SUCCESS, FD_VM_COMPUTE_UNIT_LIMIT, ver, text, text_cnt, instr_ctx );
 
   /* A block succeeds when the CU budget is exactly its cost, and fails
      when the CU budget is one short. */
 
-  ic = test_program_exec( "btl-exact", 0UL, FD_VM_SUCCESS, 5000UL, ver, text, text_cnt, syscalls, instr_ctx );
+  ic = test_program_exec( "btl-exact", 0UL, FD_VM_SUCCESS, 5000UL, ver, text, text_cnt, instr_ctx );
   FD_TEST( ic==5000UL );
-  test_program_exec( "btl-short", 0UL, FD_VM_ERR_EBPF_EXCEEDED_MAX_INSTRUCTIONS, 4999UL, ver, text, text_cnt, syscalls, instr_ctx );
+  test_program_exec( "btl-short", 0UL, FD_VM_ERR_EBPF_EXCEEDED_MAX_INSTRUCTIONS, 4999UL, ver, text, text_cnt, instr_ctx );
 
   /* This is the case for LDDW instructions too: each LDDW costs one CU but
      occupies two text words, so the block_text_limit must be
      2*(remaining cu budget). */
 
   text_cnt = build_lddw_block( text, 4000UL ); /* 4001 instructions, 8001 text words */
-  ic = test_program_exec( "btl-lddw-exact", 0UL, FD_VM_SUCCESS, 4001UL, ver, text, text_cnt, syscalls, instr_ctx );
+  ic = test_program_exec( "btl-lddw-exact", 0UL, FD_VM_SUCCESS, 4001UL, ver, text, text_cnt, instr_ctx );
   FD_TEST( ic==4001UL );
-  test_program_exec( "btl-lddw-short", 0UL, FD_VM_ERR_EBPF_EXCEEDED_MAX_INSTRUCTIONS, 4000UL, ver, text, text_cnt, syscalls, instr_ctx );
+  test_program_exec( "btl-lddw-short", 0UL, FD_VM_ERR_EBPF_EXCEEDED_MAX_INSTRUCTIONS, 4000UL, ver, text, text_cnt, instr_ctx );
 
   /* Blocks which have a large amount of instructions but a small amount of
      remaining CU fail early, instead of scanning to the end. */
 
   text_cnt = build_alu_block( text, 60000UL );
-  ic = test_program_exec( "btl-fail-early", 0UL, FD_VM_ERR_EBPF_EXCEEDED_MAX_INSTRUCTIONS, 100UL, ver, text, text_cnt, syscalls, instr_ctx );
+  ic = test_program_exec( "btl-fail-early", 0UL, FD_VM_ERR_EBPF_EXCEEDED_MAX_INSTRUCTIONS, 100UL, ver, text, text_cnt, instr_ctx );
   FD_TEST( ic<=2UL*100UL+2UL ); /* stopped near the limit       */
   FD_TEST( ic< text_cnt      ); /* did not scan the whole block */
 
   FD_LOG_NOTICE(( "test_block_text_limit: ok" ));
 }
 
-static fd_sbpf_syscalls_t _syscalls[ FD_SBPF_SYSCALLS_SLOT_CNT ];
+/* SIMD-0645: sol_multi3 conformance tests covering r0/r2 results,
+   preservation of all other registers and VM memory, exact 1 CU
+   metering, trace/notrace parity, feature gating, and SBPF V3. */
+static void
+test_sol_multi3( fd_exec_instr_ctx_t * instr_ctx ) {
+  uint const multi3_hash = fd_murmur3_32( "sol_multi3", 10UL, 0U );
+  FD_TEST( multi3_hash==0xdb0f6d13U );
+  FD_TEST( (int)multi3_hash==-619746029 );
+
+  static struct {
+    ulong a_lo, a_hi;
+    ulong b_lo, b_hi;
+    ulong exp_lo, exp_hi;
+  } const vectors[] = {
+    { 0UL,                  0UL,                  0UL,                  0UL,                  0UL,                  0UL                  },
+    { 0UL,                  0UL,                  ULONG_MAX,            ULONG_MAX,            0UL,                  0UL                  },
+    { ULONG_MAX,            ULONG_MAX,            0UL,                  0UL,                  0UL,                  0UL                  },
+    { 1UL,                  0UL,                  1UL,                  0UL,                  1UL,                  0UL                  },
+    { 1UL,                  0UL,                  ULONG_MAX,            ULONG_MAX,            ULONG_MAX,            ULONG_MAX            },
+    { ULONG_MAX,            ULONG_MAX,            1UL,                  0UL,                  ULONG_MAX,            ULONG_MAX            },
+    { ULONG_MAX,            0UL,                  ULONG_MAX,            0UL,                  1UL,                  0xfffffffffffffffeUL },
+    { ULONG_MAX,            0UL,                  2UL,                  0UL,                  0xfffffffffffffffeUL, 1UL                  },
+    { 0UL,                  1UL,                  0UL,                  1UL,                  0UL,                  0UL                  },
+    { 0UL,                  0x8000000000000000UL, 1UL,                  0UL,                  0UL,                  0x8000000000000000UL },
+    { 0UL,                  0x8000000000000000UL, 2UL,                  0UL,                  0UL,                  0UL                  },
+    { 0UL,                  0x8000000000000000UL, 3UL,                  0UL,                  0UL,                  0x8000000000000000UL },
+    { 0UL,                  0x8000000000000000UL, 0UL,                  0x8000000000000000UL, 0UL,                  0UL                  },
+    { ULONG_MAX,            ULONG_MAX,            2UL,                  0UL,                  0xfffffffffffffffeUL, ULONG_MAX            },
+    { ULONG_MAX,            ULONG_MAX,            ULONG_MAX,            ULONG_MAX,            1UL,                  0UL                  },
+    { 0x0123456789abcdefUL, 0x0000000000000005UL, 0xfedcba9876543210UL, 0x0000000000000003UL, 0x2236d88fe5618cf0UL, 0xfedb6f319a203b5fUL },
+    { 0xfedcba9876543210UL, 0x0000000000000003UL, 0x0123456789abcdefUL, 0x0000000000000005UL, 0x2236d88fe5618cf0UL, 0xfedb6f319a203b5fUL },
+    { 0x1111111111111111UL, 0x2222222222222222UL, 0x3333333333333333UL, 0x4444444444444444UL, 0x2fc962fc962fc963UL, 0xa2b3c4d5e6f8091aUL },
+  };
+
+  ulong prog[] = {
+    fd_vm_instr( FD_SBPF_OP_CALL_IMM, 0UL, 0UL, 0, multi3_hash ),
+    fd_vm_instr( FD_SBPF_OP_EXIT,     0UL, 0UL, 0, 0U          ),
+  };
+
+  fd_sha256_t _sha[1]; fd_sha256_t * sha = fd_sha256_join( fd_sha256_new( _sha ) );
+  fd_vm_t     _vm0[1]; fd_vm_t     * vm0 = fd_vm_join    ( fd_vm_new    ( _vm0 ) );
+  fd_vm_t     _vm1[1]; fd_vm_t     * vm1 = fd_vm_join    ( fd_vm_new    ( _vm1 ) );
+  FD_TEST( vm0 && vm1 );
+
+  ulong trace_sz = fd_vm_trace_footprint( 4096UL );
+  uchar * trace_mem = malloc( trace_sz );
+  FD_TEST( trace_mem );
+  fd_vm_trace_t * trace = fd_vm_trace_join( fd_vm_trace_new( trace_mem, 4096UL ) );
+  FD_TEST( trace );
+
+  uchar input_buf[ 64 ] __attribute__((aligned(8)));
+  uchar input_ref[ 64 ];
+  fd_memset( input_buf, 0xA5, sizeof(input_buf) );
+  fd_memcpy( input_ref, input_buf, sizeof(input_buf) );
+  fd_vm_input_region_t region = {
+    .vaddr_offset           = 0UL,
+    .haddr                  = (ulong)input_buf,
+    .region_sz              = (uint)sizeof(input_buf),
+    .address_space_reserved = sizeof(input_buf),
+    .is_writable            = 1U,
+  };
+
+  ulong const saved_feat = instr_ctx->bank->f.features.enable_sol_multi3;
+
+  /* 1. Feature enabled: verify all vectors on V3, trace & notrace */
+  instr_ctx->bank->f.features.enable_sol_multi3 = 0UL;
+
+  for( ulong i=0UL; i<sizeof(vectors)/sizeof(vectors[0]); i++ ) {
+    ulong init_reg[ FD_VM_REG_CNT ] = {
+      0x0101010101010101UL,
+      vectors[i].a_lo,
+      vectors[i].a_hi,
+      vectors[i].b_lo,
+      vectors[i].b_hi,
+      0x5555555555555555UL,
+      0x6666666666666666UL,
+      0x7777777777777777UL,
+      0x8888888888888888UL,
+      0x9999999999999999UL,
+      0UL,
+    };
+    ulong const entry_cu = 100UL;
+
+    FD_TEST( fd_vm_init( vm0, instr_ctx, FD_VM_HEAP_DEFAULT, entry_cu,
+                         (uchar *)prog, sizeof(prog), prog, 2UL, 0UL, sizeof(prog),
+                         0UL, NULL, FD_SBPF_V3, NULL, sha, &region, 1U, NULL, 0, 0, init_reg ) );
+    FD_TEST( fd_vm_validate( vm0 )==FD_VM_SUCCESS );
+    fd_memset( vm0->stack, 0x5A, 256UL );
+    fd_memset( vm0->heap,  0x3C, 256UL );
+    ulong saved_r10 = vm0->reg[10];
+
+    FD_TEST( fd_vm_exec_notrace( vm0 )==FD_VM_SUCCESS );
+    FD_TEST( vm0->reg[0]==vectors[i].exp_lo );
+    FD_TEST( vm0->reg[2]==vectors[i].exp_hi );
+    FD_TEST( vm0->reg[1]==vectors[i].a_lo );
+    FD_TEST( vm0->reg[3]==vectors[i].b_lo );
+    FD_TEST( vm0->reg[4]==vectors[i].b_hi );
+    FD_TEST( vm0->reg[5]==0x5555555555555555UL );
+    FD_TEST( vm0->reg[6]==0x6666666666666666UL );
+    FD_TEST( vm0->reg[7]==0x7777777777777777UL );
+    FD_TEST( vm0->reg[8]==0x8888888888888888UL );
+    FD_TEST( vm0->reg[9]==0x9999999999999999UL );
+    FD_TEST( vm0->reg[10]==saved_r10 );
+    /* CALL_IMM (1 CU) + EXIT (1 CU) = 2 CU total */
+    FD_TEST( vm0->ic==2UL );
+    FD_TEST( vm0->cu==entry_cu - 2UL );
+    /* VM memory untouched */
+    FD_TEST( !memcmp( input_buf, input_ref, sizeof(input_buf) ) );
+    for( ulong b=0UL; b<256UL; b++ ) {
+      FD_TEST( vm0->stack[b]==0x5AU );
+      FD_TEST( vm0->heap [b]==0x3CU );
+    }
+
+    /* Trace backend parity */
+    fd_vm_trace_reset( trace );
+    FD_TEST( fd_vm_init( vm1, instr_ctx, FD_VM_HEAP_DEFAULT, entry_cu,
+                         (uchar *)prog, sizeof(prog), prog, 2UL, 0UL, sizeof(prog),
+                         0UL, NULL, FD_SBPF_V3, trace, sha, &region, 1U, NULL, 0, 0, init_reg ) );
+    FD_TEST( fd_vm_exec_trace( vm1 )==FD_VM_SUCCESS );
+    FD_TEST( vm1->ic==vm0->ic );
+    FD_TEST( vm1->cu==vm0->cu );
+    FD_TEST( vm1->pc==vm0->pc );
+    for( ulong r=0UL; r<FD_VM_REG_CNT; r++ ) FD_TEST( vm1->reg[r]==vm0->reg[r] );
+  }
+
+  /* 2. Exact CU boundary: 1 CU allows CALL_IMM to complete and faults on EXIT;
+        0 CU faults on CALL_IMM before modifying r0/r2. */
+  {
+    ulong init_reg[ FD_VM_REG_CNT ] = { 0x11UL, 7UL, 0UL, 6UL, 0UL };
+    FD_TEST( fd_vm_init( vm0, instr_ctx, FD_VM_HEAP_DEFAULT, 1UL,
+                         (uchar *)prog, sizeof(prog), prog, 2UL, 0UL, sizeof(prog),
+                         0UL, NULL, FD_SBPF_V3, NULL, sha, NULL, 0U, NULL, 0, 0, init_reg ) );
+    FD_TEST( fd_vm_exec_notrace( vm0 )==FD_VM_ERR_EBPF_EXCEEDED_MAX_INSTRUCTIONS );
+    FD_TEST( vm0->pc==1UL );
+    FD_TEST( vm0->cu==0UL );
+    FD_TEST( vm0->reg[0]==42UL );
+    FD_TEST( vm0->reg[2]==0UL );
+
+    FD_TEST( fd_vm_init( vm0, instr_ctx, FD_VM_HEAP_DEFAULT, 0UL,
+                         (uchar *)prog, sizeof(prog), prog, 2UL, 0UL, sizeof(prog),
+                         0UL, NULL, FD_SBPF_V3, NULL, sha, NULL, 0U, NULL, 0, 0, init_reg ) );
+    FD_TEST( fd_vm_exec_notrace( vm0 )==FD_VM_ERR_EBPF_EXCEEDED_MAX_INSTRUCTIONS );
+    FD_TEST( vm0->pc==0UL );
+    FD_TEST( vm0->cu==0UL );
+    FD_TEST( vm0->reg[0]==0x11UL );
+    FD_TEST( vm0->reg[2]==0UL );
+  }
+
+  /* 3. V3 internal call (src=1) with imm=multi3_hash must NOT dispatch sol_multi3 */
+  {
+    ulong prog_src1[] = {
+      fd_vm_instr( FD_SBPF_OP_CALL_IMM, 0UL, 1UL, 0, multi3_hash ),
+      fd_vm_instr( FD_SBPF_OP_EXIT,     0UL, 0UL, 0, 0U          ),
+    };
+    FD_TEST( fd_vm_init( vm0, instr_ctx, FD_VM_HEAP_DEFAULT, 10UL,
+                         (uchar *)prog_src1, sizeof(prog_src1), prog_src1, 2UL, 0UL, sizeof(prog_src1),
+                         0UL, NULL, FD_SBPF_V3, NULL, sha, NULL, 0U, NULL, 0, 0, (ulong[FD_VM_REG_CNT]){0} ) );
+    FD_TEST( fd_vm_validate( vm0 )==FD_VM_SUCCESS );
+    FD_TEST( fd_vm_exec_notrace( vm0 )==FD_VM_ERR_EBPF_UNSUPPORTED_INSTRUCTION );
+  }
+
+  /* 4. Feature disabled: sol_multi3 fails with UNSUPPORTED_INSTRUCTION */
+  instr_ctx->bank->f.features.enable_sol_multi3 = FD_FEATURE_DISABLED;
+  {
+    FD_TEST( fd_vm_init( vm0, instr_ctx, FD_VM_HEAP_DEFAULT, 10UL,
+                         (uchar *)prog, sizeof(prog), prog, 2UL, 0UL, sizeof(prog),
+                         0UL, NULL, FD_SBPF_V3, NULL, sha, NULL, 0U, NULL, 0, 0, (ulong[FD_VM_REG_CNT]){0} ) );
+    FD_TEST( fd_vm_exec_notrace( vm0 )==FD_VM_ERR_EBPF_UNSUPPORTED_INSTRUCTION );
+  }
+
+  instr_ctx->bank->f.features.enable_sol_multi3 = saved_feat;
+  fd_vm_trace_delete( fd_vm_trace_leave( trace ) );
+  free( trace_mem );
+  fd_vm_delete( fd_vm_leave( vm1 ) );
+  fd_vm_delete( fd_vm_leave( vm0 ) );
+  fd_sha256_delete( fd_sha256_leave( sha ) );
+
+  FD_LOG_NOTICE(( "%-20s PASS", "sol-multi3" ));
+}
 
 int
 main( int     argc,
@@ -640,31 +1131,32 @@ main( int     argc,
 
   fd_rng_t _rng[1]; fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, 0U, 0UL ) );
 
-  fd_sbpf_syscalls_t * syscalls = fd_sbpf_syscalls_join( fd_sbpf_syscalls_new( _syscalls ) ); FD_TEST( syscalls );
-
   static fd_exec_instr_ctx_t instr_ctx[1];
   static fd_bank_t           bank[1];
   static fd_txn_out_t        txn_out[1];
+  static fd_log_collector_t  log_collector[1];
+  fd_log_collector_init( log_collector, 0 );
+  runtime->log.log_collector = log_collector;
   test_vm_minimal_exec_instr_ctx( instr_ctx, runtime, bank, txn_out );
 
-  FD_TEST( fd_vm_syscall_register( syscalls, "accumulator", accumulator_syscall )==FD_VM_SUCCESS );
+  runtime->instr.stack_sz = 15UL; /* returned by sol_get_stack_height */
 
 # define TEST_PROGRAM_SUCCESS( test_case_name, expected_result, text_cnt, ... ) do {         \
     ulong _text[ text_cnt ] = { __VA_ARGS__ };                                               \
     test_program_exec( (test_case_name), (expected_result), FD_VM_SUCCESS, FD_VM_COMPUTE_UNIT_LIMIT, \
-                          TEST_VM_DEFAULT_SBPF_VERSION, _text, (text_cnt), syscalls, instr_ctx ); \
+                          TEST_VM_DEFAULT_SBPF_VERSION, _text, (text_cnt), instr_ctx ); \
   } while(0)
 
 # define TEST_V3_SUCCESS( test_case_name, expected_result, text_cnt, ... ) do { \
     ulong _text[ text_cnt ] = { __VA_ARGS__ };                                  \
     test_program_exec( (test_case_name), (expected_result), FD_VM_SUCCESS, FD_VM_COMPUTE_UNIT_LIMIT, \
-                          FD_SBPF_V3, _text, (text_cnt), syscalls, instr_ctx ); \
+                          FD_SBPF_V3, _text, (text_cnt), instr_ctx ); \
   } while(0)
 
 # define TEST_V3_ERROR( test_case_name, expected_err, text_cnt, ... ) do {    \
     ulong _text[ text_cnt ] = { __VA_ARGS__ };                                \
     test_program_exec( (test_case_name), 0UL, (expected_err), FD_VM_COMPUTE_UNIT_LIMIT, \
-                          FD_SBPF_V3, _text, (text_cnt), syscalls, instr_ctx ); \
+                          FD_SBPF_V3, _text, (text_cnt), instr_ctx ); \
   } while(0)
 
 # define FD_SBPF_INSTR(op, dst, src, off, val) (fd_vm_instr( op, dst, src, off, val ))
@@ -1281,38 +1773,43 @@ main( int     argc,
     FD_SBPF_INSTR(FD_SBPF_OP_EXIT,      0,      0,      0, 0),
   );
 
-  TEST_PROGRAM_SUCCESS("syscall", 15, 7,
+  TEST_PROGRAM_SUCCESS("syscall", 15, 2,
+    FD_SBPF_INSTR(FD_SBPF_OP_CALL_IMM,      0,      0,      0, fd_murmur3_32( "sol_get_stack_height", 20UL, 0U ) ),
+    FD_SBPF_INSTR(FD_SBPF_OP_EXIT,          0,      0,      0, 0),
+  );
+
+  fd_log_collector_init( log_collector, 1 );
+  TEST_PROGRAM_SUCCESS("syscall-args", 0, 8,
+    FD_SBPF_INSTR(FD_SBPF_OP_MOV64_IMM, FD_SBPF_R0,  0,      0, 99),
     FD_SBPF_INSTR(FD_SBPF_OP_MOV64_IMM, FD_SBPF_R1,  0,      0, 1),
     FD_SBPF_INSTR(FD_SBPF_OP_MOV64_IMM, FD_SBPF_R2,  0,      0, 2),
     FD_SBPF_INSTR(FD_SBPF_OP_MOV64_IMM, FD_SBPF_R3,  0,      0, 3),
     FD_SBPF_INSTR(FD_SBPF_OP_MOV64_IMM, FD_SBPF_R4,  0,      0, 4),
     FD_SBPF_INSTR(FD_SBPF_OP_MOV64_IMM, FD_SBPF_R5,  0,      0, 5),
-    FD_SBPF_INSTR(FD_SBPF_OP_CALL_IMM,      0,      0,      0, fd_murmur3_32( "accumulator", 11UL, 0U ) ),
-
-    FD_SBPF_INSTR(FD_SBPF_OP_EXIT,      0,      0,      0, 0),
+    FD_SBPF_INSTR(FD_SBPF_OP_CALL_IMM,      0,      0,      0, fd_murmur3_32( "sol_log_64_", 11UL, 0U ) ),
+    FD_SBPF_INSTR(FD_SBPF_OP_EXIT,          0,      0,      0, 0),
   );
+  expect_single_log( log_collector, "Program log: 0x1, 0x2, 0x3, 0x4, 0x5" );
 
   /* SIMD-0178: Static syscalls (SBPF V3+) */
 
-  TEST_V3_SUCCESS("static-syscall", 15, 7,
-    FD_SBPF_INSTR(FD_SBPF_OP_MOV64_IMM, FD_SBPF_R1,  0,      0, 1),
-    FD_SBPF_INSTR(FD_SBPF_OP_MOV64_IMM, FD_SBPF_R2,  0,      0, 2),
-    FD_SBPF_INSTR(FD_SBPF_OP_MOV64_IMM, FD_SBPF_R3,  0,      0, 3),
-    FD_SBPF_INSTR(FD_SBPF_OP_MOV64_IMM, FD_SBPF_R4,  0,      0, 4),
-    FD_SBPF_INSTR(FD_SBPF_OP_MOV64_IMM, FD_SBPF_R5,  0,      0, 5),
-    FD_SBPF_INSTR(FD_SBPF_OP_CALL_IMM,  0,           0,      0, fd_murmur3_32( "accumulator", 11UL, 0U ) ),
+  TEST_V3_SUCCESS("static-syscall", 15, 2,
+    FD_SBPF_INSTR(FD_SBPF_OP_CALL_IMM,  0,           0,      0, fd_murmur3_32( "sol_get_stack_height", 20UL, 0U ) ),
     FD_SBPF_INSTR(FD_SBPF_OP_EXIT,      0,           0,      0, 0),
   );
 
-  TEST_V3_SUCCESS("static-syscall-args", 150, 7,
+  fd_log_collector_init( log_collector, 1 );
+  TEST_V3_SUCCESS("static-syscall-args", 0, 8,
+    FD_SBPF_INSTR(FD_SBPF_OP_MOV64_IMM, FD_SBPF_R0,  0,      0, 99),
     FD_SBPF_INSTR(FD_SBPF_OP_MOV64_IMM, FD_SBPF_R1,  0,      0, 10),
     FD_SBPF_INSTR(FD_SBPF_OP_MOV64_IMM, FD_SBPF_R2,  0,      0, 20),
     FD_SBPF_INSTR(FD_SBPF_OP_MOV64_IMM, FD_SBPF_R3,  0,      0, 30),
     FD_SBPF_INSTR(FD_SBPF_OP_MOV64_IMM, FD_SBPF_R4,  0,      0, 40),
     FD_SBPF_INSTR(FD_SBPF_OP_MOV64_IMM, FD_SBPF_R5,  0,      0, 50),
-    FD_SBPF_INSTR(FD_SBPF_OP_CALL_IMM,  0,           0,      0, fd_murmur3_32( "accumulator", 11UL, 0U ) ),
+    FD_SBPF_INSTR(FD_SBPF_OP_CALL_IMM,  0,           0,      0, fd_murmur3_32( "sol_log_64_", 11UL, 0U ) ),
     FD_SBPF_INSTR(FD_SBPF_OP_EXIT,      0,           0,      0, 0),
   );
+  expect_single_log( log_collector, "Program log: 0xa, 0x14, 0x1e, 0x28, 0x32" );
 
   TEST_V3_SUCCESS("static-call-fwd", 42, 4,
     FD_SBPF_INSTR(FD_SBPF_OP_CALL_IMM,  0,           1,   0, 1),
@@ -1348,19 +1845,22 @@ main( int     argc,
     FD_SBPF_INSTR(FD_SBPF_OP_EXIT,      0,          0,      0, 0),
   );
 
-  TEST_V3_SUCCESS("static-call-then-external-syscall", 100, 11,
+  fd_log_collector_init( log_collector, 1 );
+  TEST_V3_SUCCESS("static-call-then-external-syscall", 0, 11,
     FD_SBPF_INSTR(FD_SBPF_OP_MOV64_IMM, FD_SBPF_R6, 0,           0, 100),
     FD_SBPF_INSTR(FD_SBPF_OP_CALL_IMM,  0,          1,           0, 7),
     FD_SBPF_INSTR(FD_SBPF_OP_MOV64_REG, FD_SBPF_R1, FD_SBPF_R6, 0, 0),
-    FD_SBPF_INSTR(FD_SBPF_OP_MOV64_IMM, FD_SBPF_R2, 0,           0, 0),
-    FD_SBPF_INSTR(FD_SBPF_OP_MOV64_IMM, FD_SBPF_R3, 0,           0, 0),
-    FD_SBPF_INSTR(FD_SBPF_OP_MOV64_IMM, FD_SBPF_R4, 0,           0, 0),
-    FD_SBPF_INSTR(FD_SBPF_OP_MOV64_IMM, FD_SBPF_R5, 0,           0, 0),
-    FD_SBPF_INSTR(FD_SBPF_OP_CALL_IMM,  0,          0,           0, fd_murmur3_32( "accumulator", 11UL, 0U ) ),
+    FD_SBPF_INSTR(FD_SBPF_OP_MOV64_IMM, FD_SBPF_R2, 0,           0, 2),
+    FD_SBPF_INSTR(FD_SBPF_OP_MOV64_IMM, FD_SBPF_R3, 0,           0, 3),
+    FD_SBPF_INSTR(FD_SBPF_OP_MOV64_IMM, FD_SBPF_R4, 0,           0, 4),
+    FD_SBPF_INSTR(FD_SBPF_OP_MOV64_IMM, FD_SBPF_R5, 0,           0, 5),
+    FD_SBPF_INSTR(FD_SBPF_OP_CALL_IMM,  0,          0,           0, fd_murmur3_32( "sol_log_64_", 11UL, 0U ) ),
     FD_SBPF_INSTR(FD_SBPF_OP_EXIT,      0,          0,           0, 0),
-    FD_SBPF_INSTR(FD_SBPF_OP_MOV64_IMM, FD_SBPF_R0, 0,           0, 0),
+    FD_SBPF_INSTR(FD_SBPF_OP_MOV64_IMM, FD_SBPF_R0, 0,           0, 99),
     FD_SBPF_INSTR(FD_SBPF_OP_EXIT,      0,          0,           0, 0),
   );
+  expect_single_log( log_collector, "Program log: 0x64, 0x2, 0x3, 0x4, 0x5" );
+  fd_log_collector_init( log_collector, 0 );
 
   TEST_V3_ERROR("static-syscall-external-missing", FD_VM_ERR_EBPF_UNSUPPORTED_INSTRUCTION, 2,
     FD_SBPF_INSTR(FD_SBPF_OP_CALL_IMM, 0, 0, 0, 0xDEADBEEF),
@@ -2041,7 +2541,7 @@ main( int     argc,
       fd_vm_instr( FD_SBPF_OP_CALL_REG, 10, 0, 0, 0 ),
       fd_vm_instr( FD_SBPF_OP_EXIT,      0, 0, 0, 0 ),
     };
-    FD_TEST( test_vm_validate( FD_SBPF_V3, vtext_callx_inv, 2, syscalls, instr_ctx )==FD_VM_ERR_INVALID_REG );
+    FD_TEST( test_vm_validate( FD_SBPF_V3, vtext_callx_inv, 2, instr_ctx )==FD_VM_ERR_INVALID_REG );
     FD_LOG_NOTICE(( "%-20s PASS", "callx-dst-inv-v3" ));
   }
 
@@ -2050,7 +2550,7 @@ main( int     argc,
       fd_vm_instr( FD_SBPF_OP_CALL_REG, 9, 0, 0, 0 ),
       fd_vm_instr( FD_SBPF_OP_EXIT,     0, 0, 0, 0 ),
     };
-    FD_TEST( test_vm_validate( FD_SBPF_V3, vtext_callx_ok, 2, syscalls, instr_ctx )==FD_VM_SUCCESS );
+    FD_TEST( test_vm_validate( FD_SBPF_V3, vtext_callx_ok, 2, instr_ctx )==FD_VM_SUCCESS );
     FD_LOG_NOTICE(( "%-20s PASS", "callx-dst-max-v3" ));
   }
 
@@ -2060,38 +2560,40 @@ main( int     argc,
       fd_vm_instr( FD_SBPF_OP_JEQ32_IMM, 0, 0, 0, 0 ),
       fd_vm_instr( FD_SBPF_OP_EXIT,      0, 0, 0, 0 ),
     };
-    FD_TEST( test_vm_validate( FD_SBPF_V0, vtext_jmp32, 3, syscalls, instr_ctx )!=FD_VM_SUCCESS );
-    FD_TEST( test_vm_validate( FD_SBPF_V3, vtext_jmp32, 3, syscalls, instr_ctx )==FD_VM_SUCCESS );
+    FD_TEST( test_vm_validate( FD_SBPF_V0, vtext_jmp32, 3, instr_ctx )!=FD_VM_SUCCESS );
+    FD_TEST( test_vm_validate( FD_SBPF_V3, vtext_jmp32, 3, instr_ctx )==FD_VM_SUCCESS );
     FD_LOG_NOTICE(( "%-20s PASS", "jmp32-vfy-gate" ));
   }
 
-  test_stack_configuration( syscalls, instr_ctx );
-  test_lazy_stack_zeroing( syscalls, instr_ctx );
-  test_lazy_heap_zeroing( syscalls, instr_ctx );
+  test_sol_multi3( instr_ctx );
+  test_stack_configuration( instr_ctx );
+  test_lazy_stack_zeroing( instr_ctx );
+  test_lazy_heap_zeroing( instr_ctx );
+  test_trace_notrace_parity( instr_ctx );
+  test_input_region_lookup( instr_ctx );
 
   ulong   text_cnt = 1024UL*1024UL;
   ulong * text     = (ulong *)malloc( sizeof(ulong)*text_cnt ); /* FIXME: gross */
 
   generate_random_alu_instrs( rng, text, text_cnt );
-  test_program_exec( "alu_bench", 0x0, FD_VM_SUCCESS, FD_VM_COMPUTE_UNIT_LIMIT, TEST_VM_DEFAULT_SBPF_VERSION, text, text_cnt, syscalls, instr_ctx );
+  test_program_exec( "alu_bench", 0x0, FD_VM_SUCCESS, FD_VM_COMPUTE_UNIT_LIMIT, TEST_VM_DEFAULT_SBPF_VERSION, text, text_cnt, instr_ctx );
 
   generate_random_alu64_instrs( rng, text, text_cnt );
-  test_program_exec( "alu64_bench", 0x0, FD_VM_SUCCESS, FD_VM_COMPUTE_UNIT_LIMIT, TEST_VM_DEFAULT_SBPF_VERSION, text, text_cnt, syscalls, instr_ctx );
+  test_program_exec( "alu64_bench", 0x0, FD_VM_SUCCESS, FD_VM_COMPUTE_UNIT_LIMIT, TEST_VM_DEFAULT_SBPF_VERSION, text, text_cnt, instr_ctx );
 
   text_cnt = 1024UL;
   generate_random_alu_instrs( rng, text, text_cnt );
-  test_program_exec( "alu_bench_short", 0x0, FD_VM_SUCCESS, FD_VM_COMPUTE_UNIT_LIMIT, TEST_VM_DEFAULT_SBPF_VERSION, text, text_cnt, syscalls, instr_ctx );
+  test_program_exec( "alu_bench_short", 0x0, FD_VM_SUCCESS, FD_VM_COMPUTE_UNIT_LIMIT, TEST_VM_DEFAULT_SBPF_VERSION, text, text_cnt, instr_ctx );
 
   generate_random_alu64_instrs( rng, text, text_cnt );
-  test_program_exec( "alu64_bench_short", 0x0, FD_VM_SUCCESS, FD_VM_COMPUTE_UNIT_LIMIT, TEST_VM_DEFAULT_SBPF_VERSION, text, text_cnt, syscalls, instr_ctx );
+  test_program_exec( "alu64_bench_short", 0x0, FD_VM_SUCCESS, FD_VM_COMPUTE_UNIT_LIMIT, TEST_VM_DEFAULT_SBPF_VERSION, text, text_cnt, instr_ctx );
 
   test_0cu_exit( runtime );
 
-  test_block_text_limit( syscalls, instr_ctx );
+  test_block_text_limit( instr_ctx );
 
   free( text );
 
-  fd_sbpf_syscalls_delete( fd_sbpf_syscalls_leave( syscalls ) );
 
   FD_LOG_NOTICE(( "pass" ));
   fd_rng_delete( fd_rng_leave( rng ) );

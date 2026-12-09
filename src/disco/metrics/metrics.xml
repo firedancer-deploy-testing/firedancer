@@ -899,10 +899,10 @@ deliberate exception with lint-allow="<rule id>")
     <histogram name="StoreFecSyncSpillDurationNanos" min="100" max="100000000" source="ticks">
         <summary>Duration of synchronously spilling one FEC payload to the store</summary>
     </histogram>
-    <counter name="Processed" enum="ShredProcessResult" summary="Shreds assigned to this tile that passed the initial parse and chained check, by processing result, plus received frags that failed the initial parse; InitialRejected and FecFatalRejected are subsets of Rejected" />
+    <counter name="Processed" enum="ShredProcessResult" summary="Shreds assigned to this tile that passed the initial parse, by processing result, plus received frags that failed the initial parse; InitialRejected and FecFatalRejected are subsets of Rejected" />
     <counter name="FecIncompleteEvicted" summary="Incomplete FEC sets evicted from the resolver to make room for new ones" />
     <counter name="InitialRejected" summary="Shreds rejected before any resources were allocated for the FEC set" />
-    <counter name="UnchainedRejected" summary="Shreds rejected because they're not chained merkle shreds" />
+    <counter name="UnchainedRejected" deprecated="true" summary="Shreds rejected because they're not chained merkle shreds" />
     <counter name="FecFatalRejected" summary="FEC sets rejected for reasons that cause the whole FEC set to become invalid" />
     <counter name="RepairNonceFailed" summary="Shreds that looked like repair responses but had an incorrect nonce" />
     <counter name="RepairRx" summary="Repair shreds received" />
@@ -920,6 +920,8 @@ deliberate exception with lint-allow="<rule id>")
 <tile name="accdb">
     <gauge name="AccountUsed" summary="Account versions in the index; every unrooted fork version counts" />
     <gauge name="AccountCapacity" summary="Account versions the index can hold" />
+    <gauge name="ChunkUsed" summary="Fork list chunks in use" />
+    <gauge name="ChunkCapacity" summary="Fork list chunks the pool can hold" />
     <counter name="AccountRelocated" summary="Accounts moved in the account database during compaction" />
     <gauge name="DiskAllocatedBytes" summary="Allocated size of the account database file" />
     <gauge name="DiskConsumedBytes" ambiguous-kind="true" summary="Bytes of the account database file written at least once, excluding never-written partition tail space" />
@@ -1598,6 +1600,13 @@ deliberate exception with lint-allow="<rule id>")
     <int value="2" name="Ignored" label="Dropped because an inserted duplicate was newer" />
 </enum>
 
+<enum name="SnapinFlushRegime">
+    <int value="0" name="DiskReserve" label="Reserving space in the accounts database file, including partition growth" />
+    <int value="1" name="DiskWrite" label="Writing the account write buffer to the accounts database file" />
+    <int value="2" name="IndexInsert" label="Inserting written accounts into the accounts database index" />
+    <int value="3" name="StakeDelegation" label="Updating stake delegations" />
+</enum>
+
 <enum name="SnapshotStreamState">
     <int value="0" name="Idle" label="Idle" />
     <int value="1" name="Processing" label="Processing" />
@@ -1623,6 +1632,10 @@ deliberate exception with lint-allow="<rule id>")
     <gauge name="AccountProgress" enum="SnapinAccountResult" summary="Accounts this tile processed in the current load, by result (Ignored accounts are not inserted); sum across tiles, rewinds on retry" />
     <counter name="AccountProcessed" summary="Accounts processed across all snapshots" />
     <counter name="AccountBatchProcessed" summary="Account batches processed across all snapshots" />
+    <counter name="FlushRegimeDurationNanos" enum="SnapinFlushRegime" source="ticks" summary="Time this tile spent flushing the account write buffer, by phase; subset of the tile's Busy regime" />
+    <histogram name="DiskWriteDurationNanos" min="100000" max="1000000000" source="ticks">
+        <summary>Duration of one write of the account write buffer to the accounts database file</summary>
+    </histogram>
 </tile>
 
 <tile name="metric">
@@ -2111,6 +2124,14 @@ deliberate exception with lint-allow="<rule id>")
     <int value="13" name="TimelineTileDay" label="timeline_tile_day" />
     <int value="14" name="FecEvents" label="fec_events" />
     <int value="15" name="FecEventArchive" label="fec_event_archive" />
+    <int value="16" name="ReplaySlotState" label="replay_slot_state" />
+    <int value="17" name="TimelineTileStateDay" label="timeline_tile_state_day" />
+    <int value="18" name="Votes" label="votes" />
+    <int value="19" name="VoteEvents" label="vote_events" />
+    <int value="20" name="ReplayLthash" label="replay_lthash" />
+    <int value="21" name="ReplayTxnBatch" label="replay_txn_batch" />
+    <int value="22" name="ReplayLthashBatch" label="replay_lthash_batch" />
+    <int value="23" name="VoteBatch" label="vote_batch" />
 </enum>
 
 <enum name="EventConnState">
@@ -2184,6 +2205,9 @@ deliberate exception with lint-allow="<rule id>")
     <gauge name="IncrementalAccountProgress" summary="Accounts changed since the base snapshot that have been written so far for the incremental snapshot being created. Resets when a snapshot starts, and stays zero for a full snapshot, which has no changed account walk" />
     <gauge name="IncrementalAccountExpected" summary="Accounts changed since the base snapshot, sampled when the incremental snapshot started; 0 for a full snapshot. Replay may record more changes while the job runs, so progress can exceed this" />
     <counter name="IoBlockedDurationNanos" source="ticks" summary="Cumulative time blocked on I/O" />
+    <histogram name="DiskWriteDurationNanos" min="10000" max="10000000000" source="ticks">
+        <summary>Duration of one write to the snapshot file</summary>
+    </histogram>
     <counter name="CompressDurationNanos" source="ticks" summary="Cumulative time spent compressing data" />
     <gauge name="IncrementalAccountUsed" summary="Distinct accounts changed in rooted slots since the last full snapshot job started; saturates at IncrementalAccountCapacity" />
     <gauge name="IncrementalAccountCapacity" summary="Maximum changed accounts that can be tracked; once reached, no incremental snapshot can be created until the next full snapshot" />
@@ -2195,6 +2219,9 @@ deliberate exception with lint-allow="<rule id>")
     <counter name="CompressConsumedBytes" summary="Uncompressed bytes fed to the compressor" />
     <counter name="DiskWrittenBytes" summary="Compressed bytes written to snapshot files" />
     <counter name="IoBlockedDurationNanos" source="ticks" summary="Cumulative time blocked on I/O" />
+    <histogram name="DiskWriteDurationNanos" min="10000" max="10000000000" source="ticks">
+        <summary>Duration of one write to the snapshot file</summary>
+    </histogram>
     <counter name="CompressDurationNanos" source="ticks" summary="Cumulative time spent compressing accounts" />
     <counter name="CacheReadTorn" summary="Cached account reads torn by eviction, handed back to snapmk to un-claim" />
 </tile>
@@ -2204,6 +2231,9 @@ deliberate exception with lint-allow="<rule id>")
     <gauge name="ExportProgressBytes" summary="Account database bytes read so far for the current snapshot creation job" />
     <gauge name="ExportExpectedBytes" summary="Account database bytes to read for the current snapshot creation job" />
     <counter name="IoBlockedDurationNanos" source="ticks" summary="Cumulative time blocked on I/O" />
+    <histogram name="DiskReadDurationNanos" min="10000" max="10000000000" source="ticks">
+        <summary>Duration of one read from the account database file</summary>
+    </histogram>
 </tile>
 
 <tile name="snapsv">
@@ -2212,6 +2242,10 @@ deliberate exception with lint-allow="<rule id>")
     <gauge name="ConnOpen" summary="Open HTTP connections to the snapshot service" />
     <counter name="HttpRxBytes" summary="Bytes received in requests to the snapshot service" />
     <counter name="HttpTxBytes" summary="Bytes sent in responses from the snapshot service" />
+    <counter name="DiskReadBytes" summary="Bytes read from snapshot files to serve requests" />
+    <histogram name="DiskReadDurationNanos" min="10000" max="10000000000">
+        <summary>Duration of one read from a snapshot file, from queueing the read until the tile sees it complete</summary>
+    </histogram>
 </tile>
 
 <tile name="motor">

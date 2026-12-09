@@ -44,12 +44,10 @@ extern const fd_pubkey_t fd_solana_spl_token_id;
 extern const fd_pubkey_t fd_solana_spl_associated_token_account_id;
 extern const fd_pubkey_t fd_solana_zk_token_proof_program_id;
 extern const fd_pubkey_t fd_solana_zk_elgamal_proof_program_id;
-extern const fd_pubkey_t fd_solana_slashing_program_id;
 
 /* Buffer accounts for BPF migrations
    https://github.com/anza-xyz/agave/blob/v2.1.6/runtime/src/bank/builtins/mod.rs#L151-L165 */
 extern const fd_pubkey_t fd_solana_feature_program_buffer_address;
-extern const fd_pubkey_t fd_solana_slashing_program_buffer_address;
 extern const fd_pubkey_t fd_solana_pata_program_buffer_address;
 
 extern const fd_hash_t fd_solana_feature_program_verified_build_hash;
@@ -71,7 +69,7 @@ extern const fd_pubkey_t fd_solana_migration_authority;
    not be writable.
 
    Whenever Agave changes the reserved account keys set, new feature-gated checks will need to be implemented in
-   `fd_exec_txn_ctx_account_is_writable_idx()`, and additional functions will need to be added here.
+   `fd_runtime_account_is_writable_idx()`, and additional functions will need to be added here.
 
    Instead of maintaining a map of sysvars and builtins, Agave recommends checking the sysvar owner account, or checking
    the reserved keys below. */

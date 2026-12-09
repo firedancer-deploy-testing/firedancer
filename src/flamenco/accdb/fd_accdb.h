@@ -117,8 +117,8 @@ fd_accdb_join( void * shaccdb );
    accordingly, the same way it does for in-shmem joiner_epochs[].
 
    Only fd_accdb_read_one_nocache, fd_accdb_read_one_snap,
-   fd_accdb_read_one_meta, fd_accdb_exists,
-   fd_accdb_lamports, and fd_accdb_data_len are supported on a readonly
+   fd_accdb_read_one_meta, fd_accdb_exists, fd_accdb_lamports,
+   fd_accdb_data_len, and fd_accdb_metrics are supported on a readonly
    join; any other API is undefined behavior. */
 
 fd_accdb_t *
@@ -129,8 +129,9 @@ fd_accdb_join_readonly( void *             ljoin,
 
 /* fd_accdb_snapshot_load_{begin,end} suspend compaction while snapshot
    writers build the index.  New layer-0 partitions are tagged Cold;
-   load_end opens a fresh Hot partition for runtime writes.  Call begin
-   before any writer starts and end after all writers stop. */
+   load_end waits for any pending root / purge requests to complete and
+   opens a fresh Hot partition for runtime writes.  Call begin before
+   any writer starts and end after all writers stop. */
 
 void
 fd_accdb_snapshot_load_begin( fd_accdb_t * accdb );
@@ -331,7 +332,8 @@ fd_accdb_purge( fd_accdb_t *       accdb,
        program's implicit programdata on the frozen parent fork.  This
        is safe because the parent is frozen, no writer ever commits to
        it so the read-only acquire cannot overlap any same-fork write,
-       and read-only acquires never mutate acc pool or fork state.
+       and read-only acquires do not change account contents or fork state
+       (they may bind a cache line in the account metadata).
 
    Violating this contract is undefined behavior: readers may see torn
    account state.  In practice, these constraints are naturally
@@ -590,9 +592,14 @@ fd_accdb_snapshot_reserve_write( fd_accdb_t * accdb,
                                  ulong        sz,
                                  ulong        dead_tail_sz );
 
-/* fd_accdb_snapshot_write_batch processes up to 8 accounts at once,
-   using software prefetching to overlap hash chain memory latency with
-   useful work.  It is thread safe across distinct joins and locks each
+/* Maximum number of accounts passed to a single
+   fd_accdb_snapshot_write_batch call. */
+#define FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX (32UL)
+
+/* fd_accdb_snapshot_write_batch processes up to
+   FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX accounts at once, using software
+   prefetching to overlap hash chain memory latency with useful work.
+   It is thread safe across distinct joins and locks each
    pubkey's hash chain across lookup and commit.  Snapshot loading
    excludes non-snapshot accdb operations while these locks are held.
    Each pubkey[i] points to a 32-byte public key.
@@ -620,12 +627,12 @@ fd_accdb_snapshot_reserve_write( fd_accdb_t * accdb,
    fork_id controls recovery behavior:
 
      USHORT_MAX, full-snapshot mode.  Existing entries with the same
-                 pubkey are replaced in-place.  No txn entries are
-                 created.
+                 pubkey are replaced in-place.  No fork list entries
+                 are created.
 
      other,      incremental-snapshot mode.  Cross-snapshot overrides
                  insert a new acc_pool entry alongside the old one and
-                 create a txn record on fork_id, so fd_accdb_purge can
+                 add it to fork_id's list, so fd_accdb_purge can
                  revert the incremental writes on failure.  Intra-fork
                  duplicates are replaced in-place. */
 
@@ -717,9 +724,9 @@ fd_accdb_flush_metrics( fd_accdb_t * accdb );
 /* fd_accdb_cache_class_occupancy snapshots the current per-size-class
    cache occupancy and capacity into the caller-provided arrays, each
    of which must have FD_ACCDB_CACHE_CLASS_CNT entries.  used[c] is the
-   number of slots in class c that currently hold a cache acc (i.e.
-   slots that have been allocated lazily and are not sitting in the
-   free list).  max[c] is the total slot capacity of class c.
+   number of lazily allocated slots minus known free slots in class c,
+   an upper bound on the number holding cached accounts.  max[c] is the
+   total slot capacity of class c.
    reserved[c] is the slots reserved by in-flight acquires, ULONG_MAX
    when reservation tracking is disabled for the class.  Reads
    are done with relaxed (volatile) loads and may be momentarily
@@ -746,7 +753,7 @@ fd_accdb_cache_class_thresholds( fd_accdb_t * accdb,
 /* FD_ACCDB_METRICS_WRITE publishes the per-joiner accdb runtime metrics
    for tile prefix TILE.  TILE must be a tile that declares the
    AccdbAccountReadonlyAcquired/... counters in metrics.xml (e.g. EXECLE,
-   EXECRP, REPLAY, TOWER, ACCDB).  m must be a fd_accdb_metrics_t const *
+   EXECRP, REPLAY).  m must be a fd_accdb_metrics_t const *
    for the joiner whose counters should be published. */
 
 #define FD_ACCDB_METRICS_WRITE( TILE, m ) do {                                              \

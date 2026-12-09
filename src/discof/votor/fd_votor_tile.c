@@ -249,6 +249,29 @@ typedef struct known_key known_key_t;
 #define SORT_BEFORE(a,b) ((a).stake>(b).stake||((a).stake==(b).stake&&memcmp((a).bls,(b).bls,FD_BLS_PUB_COMPRESSED_SZ)<0))
 #include "../../util/tmpl/fd_sort.c"
 
+struct fd_votor_out_ctx {
+  ulong  idx;
+  void * mem;
+  ulong  chunk0;
+  ulong  wmark;
+  ulong  chunk;
+};
+typedef struct fd_votor_out_ctx fd_votor_out_ctx_t;
+
+static fd_votor_out_ctx_t
+votor_out_link( fd_topo_t const *      topo,
+                fd_topo_tile_t const * tile,
+                ulong                  out_idx ) {
+  fd_topo_link_t const * link = &topo->links[ tile->out_link_id[ out_idx ] ];
+  fd_votor_out_ctx_t out = {0};
+  out.idx    = out_idx;
+  out.mem    = topo->workspaces[ topo->objs[ link->dcache_obj_id ].wksp_id ].wksp;
+  out.chunk0 = fd_dcache_compact_chunk0( out.mem, link->dcache );
+  out.wmark  = fd_dcache_compact_wmark ( out.mem, link->dcache, link->mtu );
+  out.chunk  = out.chunk0;
+  return out;
+}
+
 struct fd_votor_tile {
 
   /* Signing */
@@ -298,6 +321,7 @@ struct fd_votor_tile {
   ulong                      next_epoch_slot;
   fd_multi_epoch_leaders_t * mleaders;
   ulong                      next_leader_slot;
+  ulong                      keyswitch_leader_slot;     /* first slot after the window in progress at the last identity switch, 0 at boot */
   ulong                      highest_vote_or_lead_slot; /* voting can be out of order, so track a hi-watermark of every vote votor decided and window it led */
   ulong                      highest_parent_ready_slot;
   ulong                      highest_certed_final_slot; /* highest slot whose final cert was published paired with its notar cert */
@@ -358,6 +382,16 @@ struct fd_votor_tile {
   struct { ulong chunk; ulong sz; ulong sig; } net_tx[ FD_VOTOR_NET_BURST ];
 
   fd_stem_context_t * stem; /* for publishing from the quic callbacks */
+
+  /* votor_gui, optional (NULL gui.out.mem when the GUI is disabled).
+     Records are batched in gui.rec and published by gui_publish. */
+
+  struct {
+    fd_votor_out_ctx_t out;
+    ulong              rec_cnt;
+    long               rec_ts;  /* fd_clock_tile_now when rec[0] was buffered */
+    fd_votor_gui_rec_t rec[ FD_VOTOR_GUI_REC_MAX ];
+  } gui;
 
   /* Scratch */
 
@@ -425,6 +459,44 @@ struct fd_votor_tile {
   ulong  adopt_req_sz;
 };
 typedef struct fd_votor_tile fd_votor_tile_t;
+
+#define GUI_MSG_MAX (QUIC_DGRAM_BURST+REWARD_VOTE_MAX+4UL)
+FD_STATIC_ASSERT( 2UL*GUI_MSG_MAX<=FD_VOTOR_GUI_REC_MAX, gui_rec_max );
+
+static void
+gui_msg( fd_votor_tile_t * ctx,
+         uchar             kind,
+         uchar             sub,
+         ulong             slot,
+         ushort            rank,
+         long              ts_ns ) {
+  if( FD_LIKELY( !ctx->gui.out.mem ) ) return;
+  if( FD_UNLIKELY( ctx->gui.rec_cnt==FD_VOTOR_GUI_REC_MAX ) ) return;
+  fd_epoch_info_t const * epoch_info = fd_ptr_if( slot>=ctx->next_epoch_slot, ctx->next_epoch_info, fd_ptr_if( slot>=ctx->curr_epoch_slot, ctx->curr_epoch_info, ctx->prev_epoch_info ) );
+  if( FD_UNLIKELY( !ctx->gui.rec_cnt ) ) ctx->gui.rec_ts = ts_ns;
+  ctx->gui.rec[ ctx->gui.rec_cnt++ ] = (fd_votor_gui_rec_t){
+    .slot        = slot,
+    .ts_ns       = ts_ns,
+    .stake       = epoch_info && rank<epoch_info->validator_cnt ? epoch_info->validators[ rank ].stake : 0UL,
+    .total_stake = epoch_info ? epoch_info->total_stake : 0UL,
+    .rank        = rank,
+    .kind        = kind,
+    .sub         = sub
+  };
+}
+
+static void
+gui_publish( fd_votor_tile_t *   ctx,
+             fd_stem_context_t * stem,
+             long                now ) {
+  if( FD_LIKELY( !ctx->gui.rec_cnt ) ) return;
+  if( FD_LIKELY( ctx->gui.rec_cnt<FD_VOTOR_GUI_REC_MAX/2UL && now<ctx->gui.rec_ts+FD_VOTOR_GUI_FLUSH_NS ) ) return;
+  ulong sz = ctx->gui.rec_cnt*sizeof(fd_votor_gui_rec_t);
+  fd_memcpy( fd_chunk_to_laddr( ctx->gui.out.mem, ctx->gui.out.chunk ), ctx->gui.rec, sz );
+  fd_stem_publish( stem, ctx->gui.out.idx, 0UL, ctx->gui.out.chunk, sz, 0UL, fd_frag_meta_ts_comp( fd_tickcount() ), fd_frag_meta_ts_comp( fd_tickcount() ) );
+  ctx->gui.out.chunk = fd_dcache_compact_next( ctx->gui.out.chunk, sz, ctx->gui.out.chunk0, ctx->gui.out.wmark );
+  ctx->gui.rec_cnt   = 0UL;
+}
 
 static void
 report_alpenglow_vote( fd_votor_tile_t * ctx,
@@ -810,6 +882,7 @@ quic_client_ack_range( fd_quic_conn_t * conn,
       if( FD_LIKELY(    rv->pkt_num[ j ]<pkt_num_lo
                      || rv->pkt_num[ j ]>pkt_num_hi ) ) continue;
       report_alpenglow_vote( ctx, NULL, &rv->vote, (uchar)( FD_VOTE_SERDE_TAG_NOTAR+rv->vote.kind ), FD_EVENT_ALPENGLOW_VOTE_PROCESSING_RESULT_ACCEPTED, 0, FD_EVENT_ALPENGLOW_VOTE_REASON_REWARD_ACKED, 0L, 0L, NULL );
+      gui_msg( ctx, FD_VOTOR_GUI_REC_KIND_VOTE_ACK, (uchar)rv->vote.kind, rv->slot, fd_vote_rank( &rv->vote ), fd_clock_tile_now( ctx->clock ) );
       rv->slot = ULONG_MAX;
       break;
     }
@@ -932,6 +1005,7 @@ quic_server_datagram_rx( fd_quic_conn_t * conn,
       FD_LOG_CRIT(( "unhandled kind" ));
     }
     report_alpenglow_vote( ctx, conn, vote, kind, result, quorum_reached, FD_EVENT_ALPENGLOW_VOTE_REASON_NOT_OUR_VOTE, aggregation_start_time, 0L, NULL );
+    if( FD_LIKELY( err==FD_VOTOR_POOL_SUCCESS && !fd_bls_set_test( ctx->scratch.bad, rank ) ) ) gui_msg( ctx, FD_VOTOR_GUI_REC_KIND_VOTE, (uchar)ctx->scratch.vote.kind, vote_slot, rank, aggregation_start_time );
     if( FD_UNLIKELY( !fd_bls_set_is_null( ctx->scratch.bad ) ) ) ban_bad_ranks( ctx, ctx->scratch.bad, vote_slot );
     reward_cert_t * rc = &ctx->reward_certs[ vote_slot%FD_VOTOR_SLOTS_PER_WINDOW ];
     if( FD_UNLIKELY( err==FD_VOTOR_POOL_SUCCESS && rc->slot==vote_slot && ( vote->kind==FD_VOTE_KIND_NOTAR || vote->kind==FD_VOTE_KIND_SKIP ) ) ) rc->dirty = 1;
@@ -1291,6 +1365,20 @@ failover_leader_floor( fd_votor_tile_t const * ctx ) {
   return fd_ulong_max( ctx->last_leader_slot, ctx->adopted_last_leader_slot );
 }
 
+/* The vote-history file gives the first eligible slot.  An adopted
+   leader floor excludes its entire window. */
+static ulong
+find_next_leader_slot( fd_votor_tile_t const * ctx,
+                       ulong                   start_slot ) {
+  start_slot = fd_ulong_max( start_slot, ctx->keyswitch_leader_slot );
+  start_slot = fd_ulong_max( start_slot, ctx->vote_history_slot );
+  if( FD_UNLIKELY( ctx->failover_enabled && ctx->adopted_last_leader_slot!=ULONG_MAX ) ) {
+    ulong window = fd_first_slot_in_window( failover_leader_floor( ctx ) );
+    start_slot = fd_ulong_max( start_slot, fd_ulong_sat_add( window, FD_VOTOR_SLOTS_PER_WINDOW ) );
+  }
+  return fd_multi_epoch_leaders_get_next_slot( ctx->mleaders, start_slot, &ctx->id_key );
+}
+
 /* The end of the highest window in which our slot states may record a
    vote that did not go out: under the restart floor, under the catch-up
    floor, or dropped by this tile.  ULONG_MAX when there is none. */
@@ -1439,15 +1527,7 @@ failover_adopt_hist( fd_votor_tile_t *   ctx,
    Runs when the identity key actually changes and updates state. */
 static void
 failover_switched( fd_votor_tile_t * ctx ) {
-  /* Skip leader windows this identity has already led. */
   ulong floor = failover_leader_floor( ctx );
-  if( FD_UNLIKELY( ctx->adopted_last_leader_slot!=ULONG_MAX ) ) {
-    ulong next_window  = fd_first_slot_in_window( ctx->highest_parent_ready_slot )+FD_VOTOR_SLOTS_PER_WINDOW;
-    ulong floor_window = fd_first_slot_in_window( floor )+FD_VOTOR_SLOTS_PER_WINDOW;
-    if( FD_UNLIKELY( floor_window>next_window ) ) {
-      ctx->next_leader_slot = fd_multi_epoch_leaders_get_next_slot( ctx->mleaders, fd_ulong_max( fd_ulong_max( ctx->curr_epoch_slot, floor_window ), ctx->vote_history_slot ), &ctx->id_key );
-    }
-  }
   int operator = !FD_VOLATILE_CONST( ctx->id_keyswitch->failover );
   ctx->vote_authority        = ( operator || ctx->failover_hist_adopted );
   ctx->installed_by_failover = !operator;
@@ -1828,7 +1908,7 @@ handle_epoch( fd_votor_tile_t *           ctx,
   /* Slot 0 is genesis.  Slot 1 is ParentReady on genesis (see
      fd_parent_ready_tracker_mark_root) even though it does not start a
      window. */
-  if( FD_UNLIKELY( ctx->next_leader_slot==ULONG_MAX ) ) ctx->next_leader_slot = fd_multi_epoch_leaders_get_next_slot( ctx->mleaders, fd_ulong_max( fd_ulong_max( msg->start_slot, 1UL ), ctx->vote_history_slot ), &ctx->id_key );
+  if( FD_UNLIKELY( ctx->next_leader_slot==ULONG_MAX ) ) ctx->next_leader_slot = find_next_leader_slot( ctx, fd_ulong_max( msg->start_slot, 1UL ) );
 
   ctx->init = !!ctx->next_epoch_info && fd_votor_pool_finalized_slot( ctx->pool )!=ULONG_MAX && !!ctx->shred_version && wfs_is_ready( ctx );
 }
@@ -1910,6 +1990,7 @@ handle_replay( fd_votor_tile_t *           ctx,
         FD_LOG_WARNING(( "cluster restart at slot %lu, discarding the vote history floor %lu", block_id.slot, ctx->vote_history_slot ));
         ctx->vote_history_slot         = 0UL;
         ctx->highest_vote_or_lead_slot = 0UL;
+        ctx->keyswitch_leader_slot     = 0UL;
         ctx->next_leader_slot          = fd_multi_epoch_leaders_get_next_slot( ctx->mleaders, fd_ulong_max( ctx->curr_epoch_slot, 1UL ), &ctx->id_key );
       }
 
@@ -2170,8 +2251,8 @@ during_housekeeping( fd_votor_tile_t * ctx ) {
          those below the floor, which the identity may have voted or led
          in here or on another machine. */
 
-      ulong next_window = fd_first_slot_in_window( ctx->highest_parent_ready_slot )+FD_VOTOR_SLOTS_PER_WINDOW;
-      ctx->next_leader_slot = fd_multi_epoch_leaders_get_next_slot( ctx->mleaders, fd_ulong_max( fd_ulong_max( ctx->curr_epoch_slot, next_window ), ctx->vote_history_slot ), &ctx->id_key );
+      ctx->keyswitch_leader_slot = fd_ulong_sat_add( fd_first_slot_in_window( ctx->highest_parent_ready_slot ), FD_VOTOR_SLOTS_PER_WINDOW );
+      ctx->next_leader_slot      = find_next_leader_slot( ctx, ctx->curr_epoch_slot );
       if( FD_UNLIKELY( ctx->failover_enabled ) ) failover_switched( ctx );
       ctx->keyswitch_state  = FD_KEYSWITCH_STATE_COMPLETED;
       fd_keyswitch_state( ctx->id_keyswitch, FD_KEYSWITCH_STATE_COMPLETED );
@@ -2218,6 +2299,7 @@ next_deadline( fd_votor_tile_t * ctx ) {
       if( FD_LIKELY( rc->dirty ) ) next = fd_long_min( next, rc->publish_ts+REWARD_REPUBLISH_NS );
     }
   }
+  if( FD_UNLIKELY( ctx->gui.rec_cnt ) ) next = fd_long_min( next, ctx->gui.rec_ts+FD_VOTOR_GUI_FLUSH_NS );
   return next==LONG_MAX ? LONG_MAX : fd_clock_tile_wallclock_to_tickcount( ctx->clock, next );
 }
 
@@ -2371,6 +2453,9 @@ after_credit( fd_votor_tile_t *   ctx,
   *charge_busy = fd_quic_service( ctx->quic_client, now ) | fd_quic_service( ctx->quic_server, now );
   for( ulong i=0UL; i<ctx->net_tx_cnt; i++ ) fd_stem_publish( stem, OUT_IDX_NET, ctx->net_tx[ i ].sig, ctx->net_tx[ i ].chunk, ctx->net_tx[ i ].sz, fd_frag_meta_ctl( 0UL, 1, 1, 0 ), 0L, 0L );
   ctx->net_tx_cnt = 0UL;
+
+  /* Publish batched votor_gui records */
+  gui_publish( ctx, stem, now );
 
   /* Not initialized. */
 
@@ -2573,6 +2658,10 @@ after_credit( fd_votor_tile_t *   ctx,
   ulong timeout_slot;
   if( FD_UNLIKELY( fd_votor_loop_poll_skip_timeout( ctx->votor, now, &timeout_slot ) ) ) { /* a timeout we set on ParentReady */
     fd_votor_loop_handle_skip_timeout( ctx->votor, timeout_slot );
+    fd_votor_msg_t * chunk = fd_chunk_to_laddr( ctx->votor_out_mem, ctx->votor_out_chunk );
+    chunk->skip_timeout = (fd_votor_skip_timeout_t){ .slot = timeout_slot };
+    fd_stem_publish( stem, OUT_IDX_VOTOR, FD_VOTOR_SIG_SKIP_TIMEOUT, ctx->votor_out_chunk, sizeof(fd_votor_msg_t), 0UL, fd_frag_meta_ts_comp( fd_tickcount() ), fd_frag_meta_ts_comp( fd_tickcount() ) );
+    ctx->votor_out_chunk = fd_dcache_compact_next( ctx->votor_out_chunk, sizeof(fd_votor_msg_t), ctx->votor_out_chunk0, ctx->votor_out_wmark );
     *opt_poll_in = 0;
     *charge_busy = 1;
   }
@@ -2586,6 +2675,10 @@ after_credit( fd_votor_tile_t *   ctx,
     ulong                   rank       = fd_vote_rank( &ctx->scratch.vote );
     ctx->highest_vote_or_lead_slot = fd_ulong_max( ctx->highest_vote_or_lead_slot, vote_slot );
     int sent = epoch_info && rank<epoch_info->validator_cnt && vote_slot>=ctx->vote_history_slot && vote_slot>=ctx->catchup_vote_slot && !fd_bls_sig_is_inf( fd_vote_sig( &ctx->scratch.vote ) );
+    /* Finality can prune a queued vote before broadcast.  A failover
+       handoff must be able to account for every vote we release. */
+    if( FD_UNLIKELY( sent && ctx->failover_enabled ) )
+      sent = vote_slot>=fd_votor_hist_first_slot( fd_votor_loop_metrics( ctx->votor ).highest_final_slot );
     if( FD_LIKELY( sent ) ) {
       if( FD_LIKELY( ctx->vote_history_fd_dir!=-1 ) ) write_vote_history( ctx );
       ulong ser_sz               = fd_vote_ser( &ctx->scratch.vote, ctx->scratch.ser );
@@ -2638,6 +2731,8 @@ after_credit( fd_votor_tile_t *   ctx,
         FD_LOG_CRIT(( "unhandled kind" ));
       }
       report_alpenglow_vote( ctx, NULL, &ctx->scratch.vote, ctx->scratch.ser[ 1 ], result, quorum_reached, FD_EVENT_ALPENGLOW_VOTE_REASON_BLOCK_REPLAYED+reason, aggregation_start_time, broadcast_start_time, leader );
+      /**/                                    gui_msg( ctx, FD_VOTOR_GUI_REC_KIND_VOTE_CAST, (uchar)kind, vote_slot, (ushort)rank, broadcast_start_time   );
+      if( FD_LIKELY( err==FD_VOTOR_POOL_SUCCESS ) ) gui_msg( ctx, FD_VOTOR_GUI_REC_KIND_VOTE,      (uchar)kind, vote_slot, (ushort)rank, aggregation_start_time );
       if( FD_UNLIKELY( leader && ( !leader->tx_conn || leader->tx_conn->state!=FD_QUIC_CONN_STATE_ACTIVE ) ) ) report_alpenglow_vote( ctx, NULL, &ctx->scratch.vote, ctx->scratch.ser[ 1 ], result, 0, FD_EVENT_ALPENGLOW_VOTE_REASON_REWARD_NO_CONNECTION, 0L, 0L, leader );
     }
     if( FD_UNLIKELY( ctx->failover_enabled ) ) failover_after_vote( ctx, stem, vote_slot, sent );
@@ -2788,8 +2883,11 @@ after_frag( fd_votor_tile_t *   ctx,
   case IN_KIND_NET: {
     if( FD_UNLIKELY( sz<sizeof(fd_eth_hdr_t)+sizeof(fd_ip4_hdr_t)+sizeof(fd_udp_hdr_t) ) ) break;
     fd_quic_t * quic = fd_ptr_if( fd_disco_netmux_sig_proto( sig )==DST_PROTO_VOTOR_CLIENT, ctx->quic_client, ctx->quic_server );
+    ulong prev_catchup_vote_slot = ctx->catchup_vote_slot;
     ctx->stem = stem;
     fd_quic_process_packet( quic, ctx->net_buf+sizeof(fd_eth_hdr_t), sz-sizeof(fd_eth_hdr_t), fd_clock_tile_now( ctx->clock ) );
+    /* A handoff can start before the next vote or replay slot publishes the new bound. */
+    if( FD_UNLIKELY( ctx->failover_enabled && ctx->catchup_vote_slot>prev_catchup_vote_slot ) ) failover_publish_hist( ctx, stem, 0 );
     for( ulong i=0UL; i<ctx->net_tx_cnt; i++ ) fd_stem_publish( stem, OUT_IDX_NET, ctx->net_tx[ i ].sig, ctx->net_tx[ i ].chunk, ctx->net_tx[ i ].sz, fd_frag_meta_ctl( 0UL, 1, 1, 0 ), 0L, 0L );
     ctx->net_tx_cnt = 0UL;
     break;
@@ -2984,6 +3082,7 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->wfs_signalled             = 0;
   ctx->net_tx_cnt                = 0UL;
   ctx->next_leader_slot          = ULONG_MAX;
+  ctx->keyswitch_leader_slot     = 0UL;
   ctx->ns_per_slot               = 400000000L; /* until epoch info */
   ctx->epoch_slot_cnt            = 0UL;
   ctx->highest_parent_ready_slot = 0UL;
@@ -3022,6 +3121,15 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->votor_out_chunk0 = fd_dcache_compact_chunk0( ctx->votor_out_mem, votor_out->dcache );
   ctx->votor_out_wmark  = fd_dcache_compact_wmark ( ctx->votor_out_mem, votor_out->dcache, votor_out->mtu );
   ctx->votor_out_chunk  = ctx->votor_out_chunk0;
+
+  ulong gui_out_idx = fd_topo_find_tile_out_link( topo, tile, "votor_gui", tile->kind_id );
+  ctx->gui.out      = (fd_votor_out_ctx_t){ .idx = ULONG_MAX };
+  ctx->gui.rec_cnt  = 0UL;
+  ctx->gui.rec_ts   = 0L;
+  if( FD_LIKELY( gui_out_idx!=ULONG_MAX ) ) {
+    FD_TEST( topo->links[ tile->out_link_id[ gui_out_idx ] ].mtu>=FD_VOTOR_GUI_MTU );
+    ctx->gui.out = votor_out_link( topo, tile, gui_out_idx );
+  }
 
   fd_topo_link_t const * net_out = &topo->links[ tile->out_link_id[ OUT_IDX_NET ] ];
   FD_TEST( !strcmp( net_out->name, "votor_net" ) );
@@ -3163,7 +3271,7 @@ populate_allowed_fds( fd_topo_t const *      topo,
   return out_cnt;
 }
 
-#define STEM_BURST FD_VOTOR_OUT_BURST /* votor_out only; EXCLUDES VOTOR_NET (has no reliable consumers) */
+#define STEM_BURST FD_VOTOR_OUT_BURST /* votor_out; covers votor_gui (1 frag per loop, see gui_publish); EXCLUDES VOTOR_NET (has no reliable consumers) */
 #define STEM_LAZY  (128L*3000L)
 
 #define STEM_CALLBACK_CONTEXT_TYPE  fd_votor_tile_t

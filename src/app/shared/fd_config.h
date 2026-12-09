@@ -27,6 +27,7 @@ struct fd_configf {
     uint sign_tile_count;
     uint gossvf_tile_count;
     uint resolv_tile_count;
+    uint dedup_tile_count;
     uint execle_tile_count;
     uint execrp_tile_count;
     uint snapdc_tile_count;
@@ -152,7 +153,7 @@ struct fd_config_net {
 
   struct {
     char xdp_mode[ 8 ]; /* "drv", "skb" or "auto" */
-    int  xdp_zero_copy; /* true/false or "auto" */
+    int  xdp_zero_copy; /* true/false, "auto", or "force" */
     char poll_mode[ 16 ]; /* "prefbusy", "softirq" or "auto" */
 
     uint xdp_rx_queue_size;
@@ -169,6 +170,7 @@ struct fd_config_net {
   } mlx5;
 
   struct {
+    uint vf_index;
     uint rx_queue_size;
     uint tx_queue_size;
   } iavf;
@@ -268,8 +270,6 @@ struct fd_config {
   struct {
     ushort expected_shred_version;
     char   expected_genesis_hash[ FD_BASE58_ENCODED_32_SZ ];
-
-    int wait_for_vote_to_start_leader;
   } consensus;
 
   struct {

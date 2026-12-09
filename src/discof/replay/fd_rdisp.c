@@ -660,7 +660,8 @@ struct fd_rdisp {
   /* pool: an fd_pool, indexed [0, depth+1), with 0 being a sentinel */
   fd_rdisp_txn_t       * pool;
   fd_rdisp_unstaged_t  * unstaged; /* parallel to pool with additional info */
-  /* ptxn_pool: an fd_pool, also indexed [0, depth*128+1), with 0 as a
+  /* ptxn_pool: an fd_pool, also indexed
+     [0, depth*FD_RDISP_MAX_ACCT_PER_TXN+acct_extra+1), with 0 as a
      sentinel. */
   fd_rdisp_ptxn_t      * ptxn_pool;
   fd_rdisp_mq_t        * mq;
@@ -1701,6 +1702,21 @@ fd_rdisp_add_txn( fd_rdisp_t          *  disp,
   }
 
   return idx;
+}
+
+int
+fd_rdisp_has_next_ready( fd_rdisp_t const *     disp,
+                         FD_RDISP_BLOCK_TAG_T   schedule_block ) {
+  fd_rdisp_blockinfo_t const * block = block_map_ele_query_const( disp->blockmap, &schedule_block, NULL, disp->block_pool );
+  if( FD_UNLIKELY( !block || !block->schedule_ready ) ) return 0;
+  if( FD_LIKELY( block->staged ) ) {
+    per_lane_info_t const * l = disp->lanes + block->staging_lane;
+    return pending_prq_cnt( l->pending ) &&
+           l->pending->linear_block_number==block->linear_block_number &&
+           l->pending->score<(float)(block->completed_cnt+1U);
+  }
+  return block->dispatched_cnt==block->completed_cnt &&
+         ( !unstaged_txn_ll_is_empty( block->ll, disp->pool ) || !ustlt_dlist_is_empty( block->ustlt_created, disp->ustlt_pool ) );
 }
 
 ulong

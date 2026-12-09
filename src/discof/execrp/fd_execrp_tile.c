@@ -27,7 +27,8 @@
    the exec tile is able to identify the correct bank and accounts
    database fork to execute the transaction against.  The exec tile then
    commits the results of the transaction to the accounts db and makes
-   any necessary updates to the bank. */
+   any necessary updates to the bank.  It also handles signature, PoH,
+   and certificate verification, reward slices, and LtHash batches. */
 
 typedef struct link_ctx {
   ulong       idx;
@@ -218,7 +219,7 @@ publish_txn_finalized_msg( fd_execrp_tile_t *  ctx,
     ulong acct_addr_cnt     = txn->acct_addr_cnt;
     ulong adtl_writable_cnt = txn->addr_table_adtl_writable_cnt;
     if( FD_LIKELY( ctx->txn_out.accounts.cnt>=acct_addr_cnt+adtl_writable_cnt ) ) {
-      FD_TEST( adtl_writable_cnt<=FD_TXN_ACCT_ADDR_MAX-1UL );
+      FD_TEST( adtl_writable_cnt<=FD_TXN_ALT_ADDR_MAX );
       fd_memcpy( ctx->result->alt_writable, &ctx->txn_out.accounts.keys[ acct_addr_cnt ], adtl_writable_cnt*sizeof(fd_pubkey_t) );
       alt_writable_cnt = adtl_writable_cnt;
     }
@@ -381,7 +382,8 @@ returnable_frag( fd_execrp_tile_t *  ctx,
       case FD_EXECRP_TT_LTHASH_SUB:
       case FD_EXECRP_TT_LTHASH_ADD: {
         /* Hash and sum.  Replay will fold the sum into the bank. */
-        ulong kind = sig>>32;
+        long  tick_start = fd_tickcount();
+        ulong kind       = sig>>32;
         fd_execrp_lthash_msg_t * msg = fd_chunk_to_laddr( ctx->replay_in->mem, chunk );
         FD_CHECK_CRIT( msg->cnt && msg->cnt<=FD_EXECRP_LTHASH_BATCH_MAX, "invalid lthash batch" );
         fd_bank_t * bank = fd_banks_bank_query( ctx->banks, msg->bank_idx );
@@ -419,6 +421,9 @@ returnable_frag( fd_execrp_tile_t *  ctx,
           fd_accdb_release( ctx->accdb, acc_cnt, acc );
           for( ulong j=0UL; j<acc_cnt; j++ ) fd_lthash_add( sum, hash+j );
         }
+        out_msg->lthash->slot       = bank->f.slot;
+        out_msg->lthash->tick_start = tick_start;
+        out_msg->lthash->tick_end   = fd_tickcount();
         fd_stem_publish( stem, ctx->execrp_replay_out->idx, (kind<<32)|ctx->tile_idx, ctx->execrp_replay_out->chunk, sizeof(*out_msg), 0UL, 0UL, 0UL );
         ctx->execrp_replay_out->chunk = fd_dcache_compact_next( ctx->execrp_replay_out->chunk, sizeof(*out_msg), ctx->execrp_replay_out->chunk0, ctx->execrp_replay_out->wmark );
         break;

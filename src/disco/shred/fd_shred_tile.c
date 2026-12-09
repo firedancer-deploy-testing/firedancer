@@ -31,6 +31,7 @@
 #include "../../flamenco/gossip/fd_gossip_message.h"
 #include "../../flamenco/runtime/sysvar/fd_sysvar_epoch_schedule.h"
 #include "../../flamenco/runtime/fd_slot_params.h"
+#include "../../discof/admin/fd_adminctl.h"
 #include "../../discof/replay/fd_replay_tile.h"
 #include "../repair/fd_repair_serde.h"
 #if FD_HAS_AVX
@@ -99,10 +100,11 @@
 #define IN_KIND_IPECHO  ( 7UL)
 #define IN_KIND_GOSSIP  ( 8UL)
 #define IN_KIND_ROOTEDR (11UL) /* Alpenglow */
+#define IN_KIND_ADMIN   (12UL)
 
 #define NET_OUT_IDX     1
 #define SIGN_OUT_IDX    2
-#define IN_LINK_MAX     32UL
+#define IN_LINK_MAX     33UL
 
 FD_STATIC_ASSERT( sizeof(fd_entry_batch_meta_t)==56UL, poh_shred_mtu );
 
@@ -177,8 +179,10 @@ typedef struct {
   ushort net_id;
 
   int skip_frag;
-  int parse_failed; /* during_frag's parse failed and this tile owns the frag, counted in after_frag once not overrun */
-  int fwd_meta;     /* during_frag copied a repair ping or metadata response this tile owns, forwarded in after_frag */
+  int parse_failed;        /* during_frag's parse failed and this tile owns the frag, counted in after_frag once not overrun */
+  int net_misrouted;       /* during_frag observed that the net tile misrouted a packet to the incorrect shred tile. */
+  ulong net_misrouted_fec; /* The FEC of the packet misrouted by the net tile. */
+  int fwd_meta;            /* during_frag copied a repair ping or metadata response this tile owns, forwarded in after_frag */
 
   ulong                    adtl_dests_leader_cnt;
   fd_shred_dest_weighted_t adtl_dests_leader    [ FD_TOPO_ADTL_DESTS_MAX ];
@@ -245,6 +249,8 @@ typedef struct {
   ulong       repair_out_wmark;
   ulong       repair_out_chunk;
 
+  ulong       admin_out_idx;
+
   /* Highest slot relayed on turbine, published for rpc
      (getMaxRetransmitSlot).  NULL if rpc is disabled. */
   ulong *     rtx_fseq;
@@ -264,7 +270,6 @@ typedef struct {
     fd_histf_t fec_fallback_write_timing[ 1 ];
     ulong shred_processing_result[ FD_FEC_RESOLVER_ADD_SHRED_RETVAL_CNT+FD_SHRED_ADD_SHRED_EXTRA_RETVAL_CNT ];
     ulong invalid_block_id_cnt;
-    ulong shred_rejected_unchained_cnt;
     ulong repair_rcv_cnt;
     ulong repair_rcv_bytes;
     ulong turbine_rcv_cnt;
@@ -403,7 +408,6 @@ metrics_write( fd_shred_ctx_t * ctx ) {
   FD_MCNT_SET  ( SHRED, STORE_FEC_SYNC_SPILLED_BYTES,        ctx->metrics->fec_fallback_write_bytes               );
 
   FD_MCNT_SET  ( SHRED, PARENT_BLOCK_ID_ZEROED, ctx->metrics->invalid_block_id_cnt         );
-  FD_MCNT_SET  ( SHRED, UNCHAINED_REJECTED,     ctx->metrics->shred_rejected_unchained_cnt );
 
   FD_MCNT_ENUM_COPY( SHRED, PROCESSED,      ctx->metrics->shred_processing_result      );
 }
@@ -420,7 +424,7 @@ before_frag( fd_shred_ctx_t * ctx,
     return 1;
   }
 
-  if( FD_UNLIKELY( !ctx->shredder->shred_version ) ) return -1;
+  if( FD_UNLIKELY( !ctx->shredder->shred_version && ctx->in_kind[ in_idx ]!=IN_KIND_ADMIN ) ) return -1;
 
   if( FD_LIKELY( ctx->in_kind[ in_idx ]==IN_KIND_POH ) ) {
     if( FD_UNLIKELY( (fd_disco_poh_sig_pkt_type( sig )==POH_PKT_TYPE_MICROBLOCK) &
@@ -450,9 +454,11 @@ during_frag( fd_shred_ctx_t * ctx,
              ulong            sz,
              ulong            ctl ) {
 
-  ctx->skip_frag    = 0;
-  ctx->parse_failed = 0;
-  ctx->fwd_meta     = 0;
+  ctx->skip_frag         = 0;
+  ctx->parse_failed      = 0;
+  ctx->net_misrouted     = 0;
+  ctx->net_misrouted_fec = 0;
+  ctx->fwd_meta          = 0;
 
   ctx->tsorig = fd_frag_meta_ts_comp( fd_tickcount() );
 
@@ -465,6 +471,8 @@ during_frag( fd_shred_ctx_t * ctx,
     fd_memcpy( ctx->shred_buffer, dcache_entry, sz );
     return;
   }
+
+  if( FD_UNLIKELY( ctx->in_kind[ in_idx ]==IN_KIND_ADMIN ) ) return;
 
   if( FD_UNLIKELY( ctx->in_kind[ in_idx ]==IN_KIND_GOSSIP ) ) {
     if( FD_UNLIKELY( chunk<ctx->in[ in_idx ].chunk0 || chunk>ctx->in[ in_idx ].wmark || sz>sizeof(fd_gossip_update_message_t) ) )
@@ -754,27 +762,32 @@ alpenglow_marker:
     if( FD_UNLIKELY( fd_disco_netmux_sig_proto( sig )==DST_PROTO_REPAIR && dgram_sz<=FD_REPAIR_RES_DE_MAX ) ) {
       ctx->skip_frag = 1;
       ctx->fwd_meta  = ctx->repair_out_idx!=ULONG_MAX &&
-                       fd_disco_netmux_sig_hash( sig )%ctx->round_robin_cnt==ctx->round_robin_id;
+                       fd_net_shred_steer( dcache_entry+hdr_sz, dgram_sz, ctx->round_robin_cnt )==ctx->round_robin_id;
       if( ctx->fwd_meta ) { /* trim trailing bytes outside the datagram */
         fd_memcpy( ctx->shred_buffer, dcache_entry, hdr_sz+dgram_sz );
         ctx->shred_buffer_sz = hdr_sz+dgram_sz;
       }
       return;
     }
-    /* ctx->shred_limit is the smallest per-slot max_shred_idx, so no
+    /* Parse only the declared datagram, the bytes net tiles steer by.
+       ctx->shred_limit is the smallest per-slot max_shred_idx, so no
        later parse is stricter.  The result may be garbage if the frag
        is overrun meanwhile, which the stem detects before after_frag. */
-    fd_shred_t const * shred = fd_shred_parse( dcache_entry+hdr_sz, sz-hdr_sz, ctx->shred_limit );
+    fd_shred_t const * shred = fd_shred_parse( dcache_entry+hdr_sz, dgram_sz, ctx->shred_limit );
     if( FD_UNLIKELY( !shred ) ) {
-      /* shred:0 is responsible for incrementing the stats on these failed parses. */
-      ctx->parse_failed = ctx->round_robin_id==0UL;
+      /* The tile owning the frag counts failed parses. */
+      ctx->parse_failed = fd_net_shred_steer( dcache_entry+hdr_sz, dgram_sz, ctx->round_robin_cnt )==ctx->round_robin_id;
       ctx->skip_frag    = 1;
       return;
     };
 
-    /* round-robin shreds between the shred tiles without splitting FEC
-       sets. */
-    if( FD_LIKELY( fd_ulong_hash( shred->slot ^ ((ulong)shred->fec_set_idx<<40) )%ctx->round_robin_cnt!=ctx->round_robin_id ) ) {
+    /* Keep only this tile's FEC sets, by the rule net tiles steer by.
+       Net tiles publish each shred only to the net_shred link of its
+       owning shred tile, so a mismatch means a misrouted frag. */
+    ulong frag_fec = fd_net_shred_steer( dcache_entry+hdr_sz, dgram_sz, ctx->round_robin_cnt );
+    if( FD_UNLIKELY( frag_fec!=ctx->round_robin_id ) ) {
+      ctx->net_misrouted = 1;
+      ctx->net_misrouted_fec = frag_fec;
       ctx->skip_frag = 1;
       return;
     }
@@ -787,16 +800,8 @@ alpenglow_marker:
       ctx->metrics->turbine_rcv_bytes += sz;
     }
 
-    /* Drop unchained merkle shreds */
-    int is_unchained = !fd_shred_is_chained( fd_shred_type( shred->variant ) );
-    if( FD_UNLIKELY( is_unchained ) ) {
-      ctx->metrics->shred_rejected_unchained_cnt++;
-      ctx->skip_frag = 1;
-      return;
-    };
-
-    fd_memcpy( ctx->shred_buffer, dcache_entry+hdr_sz, sz-hdr_sz );
-    ctx->shred_buffer_sz = sz-hdr_sz;
+    fd_memcpy( ctx->shred_buffer, dcache_entry+hdr_sz, dgram_sz );
+    ctx->shred_buffer_sz = dgram_sz;
   }
 }
 
@@ -988,16 +993,7 @@ complete_fec_set( fd_shred_ctx_t *         ctx,
     }
 
     /* Replay requires the FEC payload before this notification.
-       Wire-shred persistence on rserve is asynchronous.
-
-       This message, the shred msg, and the FEC evict msg constitute
-       the max 3 possible messages to repair/replay per after_frag.
-       In reality, it is only possible to publish all 3 in the case
-       where we receive a coding shred first for a FEC set where
-       (N=1,K=18), which allows for the FEC set to be instantly
-       completed by the singular coding shred, and that also happens
-       to evict a FEC set from the curr_map.  When fix-32 arrives, the
-       link burst value can be lowered to 2. */
+       Wire-shred persistence on rserve is asynchronous. */
     ulong sig = again ? SHRED_SIG_FEC_COMPLETE_AGAIN : ( is_leader ? SHRED_SIG_FEC_COMPLETE_LEADER : SHRED_SIG_FEC_COMPLETE );
 
     fd_fec_complete_t * complete_msg = fd_chunk_to_laddr( ctx->shred_out_mem, ctx->shred_out_chunk );
@@ -1032,6 +1028,16 @@ complete_fec_set( fd_shred_ctx_t *         ctx,
   if( FD_LIKELY( !is_leader && set->turbine_shred_rcvd ) ) fan_out( ctx, stem, set, is_leader, 0, tsorig );
 }
 
+static int
+has_shred_destination( fd_shred_dest_weighted_t const * dests,
+                       ulong                            dest_cnt,
+                       uint                             ip4,
+                       ushort                           port ) {
+  for( ulong i=0UL; i<dest_cnt; i++ )
+    if( dests[ i ].ip4==ip4 && dests[ i ].port==port ) return 1;
+  return 0;
+}
+
 static void
 after_frag( fd_shred_ctx_t *    ctx,
             ulong               in_idx,
@@ -1043,15 +1049,37 @@ after_frag( fd_shred_ctx_t *    ctx,
             fd_stem_context_t * stem ) {
   (void)seq;
   (void)sz;
-  (void)tsorig;
 
   if( FD_UNLIKELY( ctx->skip_frag ) ) {
     ctx->metrics->shred_processing_result[ FD_METRICS_ENUM_SHRED_PROCESS_RESULT_V_PARSE_FAILED_IDX ] += (ulong)ctx->parse_failed;
+    /* Misrouting a packet indicates a programming bug so we abort the validator. */
+    if( FD_UNLIKELY( ctx->net_misrouted ) ) FD_LOG_ERR(( "net tile misrouted frag with incorrect fec: %lu != %lu", ctx->round_robin_id, ctx->net_misrouted_fec ));
     if( FD_UNLIKELY( ctx->fwd_meta ) ) {
       fd_memcpy( fd_chunk_to_laddr( ctx->repair_out_mem, ctx->repair_out_chunk ), ctx->shred_buffer, ctx->shred_buffer_sz );
       fd_stem_publish( stem, ctx->repair_out_idx, sig, ctx->repair_out_chunk, ctx->shred_buffer_sz, 0UL, 0UL, tspub );
       ctx->repair_out_chunk = fd_dcache_compact_next( ctx->repair_out_chunk, ctx->shred_buffer_sz, ctx->repair_out_chunk0, ctx->repair_out_wmark );
     }
+    return;
+  }
+
+  if( FD_UNLIKELY( ctx->in_kind[ in_idx ]==IN_KIND_ADMIN ) ) {
+    uint   ip4  = fd_adminctl_shred_dest_sig_ip4 ( sig );
+    ushort port = fd_adminctl_shred_dest_sig_port( sig );
+    ulong  type = fd_adminctl_shred_dest_sig_type( sig );
+    int add_leader     = (type & FD_ADMINCTL_SHRED_DEST_TYPE_LEADER) &&
+                         !has_shred_destination( ctx->adtl_dests_leader, ctx->adtl_dests_leader_cnt, ip4, port );
+    int add_retransmit = (type & FD_ADMINCTL_SHRED_DEST_TYPE_RETRANSMIT) &&
+                         !has_shred_destination( ctx->adtl_dests_retransmit, ctx->adtl_dests_retransmit_cnt, ip4, port );
+    ulong result = FD_ADMINCTL_RESULT_SUCCESS;
+    if( FD_UNLIKELY( (add_leader     && ctx->adtl_dests_leader_cnt    ==FD_TOPO_ADTL_DESTS_MAX) ||
+                     (add_retransmit && ctx->adtl_dests_retransmit_cnt==FD_TOPO_ADTL_DESTS_MAX) ) ) {
+      result = FD_ADD_SHRED_DEST_RESULT_FULL;
+    } else {
+      fd_shred_dest_weighted_t dest = { .ip4=ip4, .port=port };
+      if( add_leader     ) ctx->adtl_dests_leader    [ ctx->adtl_dests_leader_cnt++     ] = dest;
+      if( add_retransmit ) ctx->adtl_dests_retransmit[ ctx->adtl_dests_retransmit_cnt++ ] = dest;
+    }
+    fd_stem_publish( stem, ctx->admin_out_idx, result, 0UL, 0UL, 0UL, tsorig, fd_frag_meta_ts_comp( fd_tickcount() ) );
     return;
   }
 
@@ -1199,9 +1227,7 @@ after_frag( fd_shred_ctx_t *    ctx,
                      shred->version==ctx->shredder->shred_version &&
                      shred->slot>ctx->future_slot &&
                      ctx->new_root<ULONG_MAX &&
-                     shred->slot>=ctx->new_root+ctx->slot_max &&
-                     fd_shred_type( shred->variant )!=FD_SHRED_TYPE_LEGACY_DATA &&
-                     fd_shred_type( shred->variant )!=FD_SHRED_TYPE_LEGACY_CODE ) ) {
+                     shred->slot>=ctx->new_root+ctx->slot_max ) ) {
       fd_bmtree_node_t root[1];
       int signed_ = fd_shred_merkle_root( shred, ctx->bmtree_mem, root ) &&
                     FD_ED25519_SUCCESS==fd_ed25519_verify( root->hash, FD_SHRED_MERKLE_ROOT_SZ, shred->signature, slot_leader->uc, ctx->sha512 );
@@ -1343,8 +1369,6 @@ unprivileged_init( fd_topo_t const *      topo,
     FD_TEST( fd_store_map_ljoin( ctx->store, ctx->map_join ) );
   }
 
-  /* If the default partial_depth is ever changed, correspondingly
-     change the size of the fd_fec_intra_pool in fd_fec_repair. */
   ulong fec_resolver_footprint = fd_fec_resolver_footprint( tile->shred.fec_resolver_depth, 1UL, fec_exposure+1UL,
                                                             128UL * tile->shred.fec_resolver_depth );
   ulong fec_set_cnt            = fd_shred_tile_fec_set_cnt( fec_exposure, tile->shred.fec_resolver_depth );
@@ -1358,6 +1382,8 @@ unprivileged_init( fd_topo_t const *      topo,
     ctx->rtx_fseq = fd_fseq_join( fd_topo_obj_laddr( topo, rtx_obj_id ) );
     FD_TEST( ctx->rtx_fseq );
   }
+
+  ctx->admin_out_idx = fd_topo_find_tile_out_link( topo, tile, "shred_admin", ctx->round_robin_id );
 
   ctx->repair_out_idx = fd_topo_find_tile_out_link( topo, tile, "shred_repair", ctx->round_robin_id );
   if( FD_LIKELY( ctx->repair_out_idx!=ULONG_MAX ) ) {
@@ -1464,7 +1490,6 @@ unprivileged_init( fd_topo_t const *      topo,
 
   for( ulong i=0UL; i<tile->in_cnt; i++ ) {
     fd_topo_link_t const * link = &topo->links[ tile->in_link_id[ i ] ];
-    fd_topo_wksp_t const * link_wksp = &topo->workspaces[ topo->objs[ link->dcache_obj_id ].wksp_id ];
 
     if( FD_LIKELY(      !strcmp( link->name, "net_shred"    ) ) ) {
       ctx->in_kind[ i ] = IN_KIND_NET;
@@ -1477,11 +1502,14 @@ unprivileged_init( fd_topo_t const *      topo,
     else if( FD_LIKELY( !strcmp( link->name, "ipecho_out"    ) ) ) ctx->in_kind[ i ] = IN_KIND_IPECHO;
     else if( FD_LIKELY( !strcmp( link->name, "replay_slot"   ) ) ) ctx->in_kind[ i ] = IN_KIND_ROOTEDR;
     else if( FD_LIKELY( !strcmp( link->name, "gossip_ciaddr" ) ) ) ctx->in_kind[ i ] = IN_KIND_GOSSIP;
-
+    else if( FD_LIKELY( !strcmp( link->name, "admin_shred"   ) ) ) {
+      FD_TEST( ctx->admin_out_idx!=ULONG_MAX );
+      ctx->in_kind[ i ] = IN_KIND_ADMIN;
+    }
     else FD_LOG_ERR(( "shred tile has unexpected input link %lu %s", i, link->name ));
 
     if( FD_LIKELY( !!link->mtu ) ) {
-      ctx->in[ i ].mem    = link_wksp->wksp;
+      ctx->in[ i ].mem    = topo->workspaces[ topo->objs[ link->dcache_obj_id ].wksp_id ].wksp;
       ctx->in[ i ].chunk0 = fd_dcache_compact_chunk0( ctx->in[ i ].mem, link->dcache );
       ctx->in[ i ].wmark  = fd_dcache_compact_wmark ( ctx->in[ i ].mem, link->dcache, link->mtu );
     }
@@ -1533,7 +1561,6 @@ unprivileged_init( fd_topo_t const *      topo,
   fd_histf_join( fd_metrics_histf_new_ns( ctx->metrics->fec_fallback_write_timing, FD_MHIST_EDGES_NS( SHRED, STORE_FEC_SYNC_SPILL_DURATION_NANOS ) ) );
   memset( ctx->metrics->shred_processing_result, '\0', sizeof(ctx->metrics->shred_processing_result) );
   ctx->metrics->invalid_block_id_cnt         = 0UL;
-  ctx->metrics->shred_rejected_unchained_cnt = 0UL;
   ctx->metrics->repair_rcv_cnt               = 0UL;
   ctx->metrics->repair_rcv_bytes             = 0UL;
   ctx->metrics->turbine_rcv_cnt              = 0UL;

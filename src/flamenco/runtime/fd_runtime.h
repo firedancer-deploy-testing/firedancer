@@ -84,14 +84,11 @@ struct fd_runtime {
 
   struct {
     uchar               stack_sz;                                /* Current depth of the instruction execution stack. */
-    fd_exec_instr_ctx_t stack[ FD_MAX_INSTRUCTION_STACK_DEPTH ]; /* Instruction execution stack. */
+    fd_exec_instr_ctx_t stack[ FD_MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268 ]; /* Instruction execution stack. */
     /* The memory for all of the instructions in the transaction
-       (including CPI instructions) are preallocated.  However, the
-       order in which the instructions are executed does not match the
-       order in which they are allocated.  The instr_trace will instead
-       be used to track the order in which the instructions are
-       executed. We add a +1 to allow any instructions past the max
-       instr trace limit to be safely allocated, so that we can fail
+       (including CPI instructions) is preallocated.  trace[] records
+       instructions in invocation order.  We add a +1 to allow any
+       instructions past the max instr trace limit to be safely allocated, so that we can fail
        out like Agave does later at the stack push step within
        fd_execute_instr.
 
@@ -139,7 +136,7 @@ struct fd_runtime {
     uchar *               tracing_mem;
   } log;
   struct {
-    uchar * frame[ FD_MAX_INSTRUCTION_STACK_DEPTH ];
+    uchar * frame[ FD_MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268 ];
   } bpf_loader_serialization;
 
   union {
@@ -174,18 +171,6 @@ struct fd_runtime {
     struct {
       fd_vote_state_versioned_t vote_state;
     } init_account;
-
-    struct {
-      fd_vote_state_versioned_t vote_state;
-      uchar                     tower_sync_landed_votes_mem[ FD_VOTE_INSTR_LANDED_VOTES_FOOTPRINT ] __attribute__((aligned(FD_VOTE_INSTR_LANDED_VOTES_ALIGN)));
-    } tower_sync;
-
-    struct {
-      /* Deprecated instructions */
-      fd_vote_state_versioned_t vote_state;
-      uchar                     compact_vs_lockout_mem    [ FD_VOTE_INSTR_LOCKOUTS_FOOTPRINT     ] __attribute__((aligned(FD_VOTE_INSTR_LOCKOUTS_ALIGN)));
-      uchar                     vs_update_landed_votes_mem[ FD_VOTE_INSTR_LANDED_VOTES_FOOTPRINT ] __attribute__((aligned(FD_VOTE_INSTR_LANDED_VOTES_ALIGN)));
-    } process_vote;
 
   } vote_program;
 
@@ -352,8 +337,7 @@ FD_PROTOTYPES_BEGIN
    and rewards updates if needed and updates sysvars.  It assumes that
    the bank and accounts database have been setup to execute against
    the bank: the bank has already been cloned from the parent bank and
-   that the database has a transaction that is linked to the parent
-   block's xid. */
+   that the bank's accdb fork is attached to the parent bank's fork. */
 
 void
 fd_runtime_block_execute_prepare( fd_banks_t *         banks,

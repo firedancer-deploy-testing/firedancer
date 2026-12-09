@@ -648,9 +648,8 @@ struct fd_sched {
   ulong                 footer_ready_bitset[ 1 ];
   ulong                 lthash_ready_bitset[ 1 ];
   ulong                 active_bank_idx; /* Index of the actively replayed block, or ULONG_MAX if no block is
-                                            actively replayed; has to have a transaction to dispatch; staged
-                                            blocks that have no transactions to dispatch are not eligible for
-                                            being active. */
+                                            actively replayed.  May have transactions to dispatch, in-flight
+                                            work, or speculative LtHash work. */
   ulong                 last_active_bank_idx;
   ulong                 staged_bitset;    /* Bit i set if staging lane i is occupied. */
   ulong                 staged_head_bank_idx[ FD_SCHED_MAX_STAGING_LANES ]; /* Head of the linear chain in each staging lane, ignored if bit i is
@@ -2418,6 +2417,18 @@ fd_sched_is_drained( fd_sched_t * sched ) {
   int nothing_inflight = sched->exec_cnt==(ulong)fd_ulong_popcnt( sched->txn_exec_ready_bitset[ 0 ]&sched->sigverify_ready_bitset[ 0 ]&sched->poh_ready_bitset[ 0 ]&sched->footer_ready_bitset[ 0 ]&sched->lthash_ready_bitset[ 0 ] );
   int nothing_queued = sched->active_bank_idx==ULONG_MAX;
   return nothing_inflight && nothing_queued;
+}
+
+int
+fd_sched_owes_poll( fd_sched_t * sched ) {
+  if( FD_UNLIKELY( sched->lthash_draining_cnt ) ) return 1;
+  if( FD_UNLIKELY( sched->active_bank_idx==ULONG_MAX ) ) return 0;
+
+  ulong exec_fully_ready_bitset = sched->sigverify_ready_bitset[ 0 ] & sched->poh_ready_bitset[ 0 ] & sched->footer_ready_bitset[ 0 ] &
+                                  sched->lthash_ready_bitset[ 0 ] & sched->txn_exec_ready_bitset[ 0 ];
+  fd_sched_block_t const * block = block_pool_ele( sched, sched->active_bank_idx );
+  return exec_fully_ready_bitset &&
+         block->add_created_cnt>block->add_surfaced_cnt && fd_rdisp_has_next_ready( sched->rdisp, sched->active_bank_idx );
 }
 
 ulong

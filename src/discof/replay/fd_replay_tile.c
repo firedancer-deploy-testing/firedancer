@@ -32,7 +32,6 @@
 #include "../../disco/genesis/fd_genesis_cluster.h"
 #include "../../discof/genesis/genesis_hash.h"
 #include "../../util/pod/fd_pod.h"
-#include "../../util/fd_boolau.h"
 #include "../../flamenco/rewards/fd_rewards.h"
 #include "../../flamenco/leaders/fd_multi_epoch_leaders.h"
 #include "../../flamenco/stakes/fd_stakes.h"
@@ -120,18 +119,6 @@
    or the snapshot boot will always be at bank index 0. */
 #define FD_REPLAY_BOOT_BANK_IDX (0UL)
 
-/* wfs_resolve_leader_gate_auto resolves to true when
-   wait_for_vote_to_start_leader is configured as auto, otherwise it
-   passes the config value through.  True keeps the leader gate armed,
-   which is correct for a non-WFS boot and for NOOP. */
-
-static inline int
-wfs_resolve_leader_gate_auto( int wait_for_vote_to_start_leader ) {
-  return fd_int_if( wait_for_vote_to_start_leader==FD_BOOLAU_AUTO,
-                    FD_BOOLAU_TRUE,
-                    wait_for_vote_to_start_leader );
-}
-
 static inline ulong
 fd_block_id_ele_get_idx( fd_block_id_ele_t * ele_arr, fd_block_id_ele_t * ele ) {
   return (ulong)(ele - ele_arr);
@@ -164,7 +151,6 @@ scratch_footprint( fd_topo_tile_t const * tile ) {
   l = FD_LAYOUT_APPEND( l, alignof(fd_reception_stats_t),       sizeof(fd_reception_stats_t)*tile->replay.max_live_slots );
   l = FD_LAYOUT_APPEND( l, fd_sched_align(),                    fd_sched_footprint( tile->replay.sched_depth, tile->replay.max_live_slots, tile->replay.max_shreds_per_block, tile->replay.max_txn_per_slot ) );
   l = FD_LAYOUT_APPEND( l, alignof(fd_pubkey_t),                FD_SCHED_LTHASH_START_WRITES_MAX*sizeof(fd_pubkey_t) );
-  l = FD_LAYOUT_APPEND( l, fd_vote_tracker_align(),             fd_vote_tracker_footprint() );
   l = FD_LAYOUT_APPEND( l, fd_capture_ctx_align(),              fd_capture_ctx_footprint() );
   l = FD_LAYOUT_APPEND( l, alignof(fd_dump_proto_ctx_t),        sizeof(fd_dump_proto_ctx_t) );
   l = FD_LAYOUT_APPEND( l, alignof(fd_event_block_completed_t), sizeof(fd_event_block_completed_t) );
@@ -209,8 +195,7 @@ query_next_leader_slot( fd_replay_tile_t * ctx,
   return ctx->next_leader_query_slot;
 }
 
-/* refresh_epoch_info republishes the epoch fields wait_info exposes.
-   Call wherever reset_slot moves. */
+/* refresh_epoch_info republishes the epoch fields wait_info exposes. */
 
 static void
 refresh_epoch_info( fd_replay_tile_t * ctx,
@@ -676,9 +661,7 @@ replay_block_start( fd_replay_tile_t * ctx,
   FD_CHECK_CRIT( parent_bank, "invariant violation: parent bank is NULL" );
   FD_CHECK_CRIT( parent_bank->state==FD_BANK_STATE_FROZEN || parent_bank->state==FD_BANK_STATE_PRUNABLE, "invariant violation: parent bank is not in correct state" );
 
-  /* Clone the bank from the parent.  We must special case the first
-     slot that is executed as the snapshot does not provide a parent
-     block id. */
+  /* Clone the bank from the parent. */
 
   bank = fd_banks_clone_from_parent( ctx->banks, bank_idx );
   if( FD_UNLIKELY( !bank ) ) {
@@ -1537,16 +1520,6 @@ maybe_switch_identity( fd_replay_tile_t * ctx ) {
 
   ctx->next_leader_query_start = ULONG_MAX;
 
-  ctx->identity_vote_rooted = 0;
-  ctx->identity_idx++;
-  fd_vote_tracker_reset( ctx->vote_tracker );
-
-  /* identity_vote_rooted was just reset, so the gate rests on the flag
-     alone and a surviving auto would read as armed (see fd_wfs.h). */
-  if( FD_UNLIKELY( ctx->wait_for_vote_to_start_leader==FD_BOOLAU_AUTO ) ) {
-    FD_LOG_CRIT(( "wait_for_vote_to_start_leader unresolved (auto) at identity rotation" ));
-  }
-
   /* Save the current sequence so the voter knows what sequence to
      consume up to. */
   ctx->keyswitch->result = fd_mcache_seq_query( ctx->slot_out_seq );
@@ -1583,6 +1556,14 @@ construct_footer_certs( fd_replay_tile_t const * ctx,
 }
 
 static void
+leader_user_agent_init( fd_replay_tile_t * ctx,
+                        int                bundle_enabled,
+                        char const *       schedule_strategy ) {
+  FD_TEST( fd_cstr_printf_check( ctx->leader_user_agent, sizeof(ctx->leader_user_agent), &ctx->leader_user_agent_len,
+                                 "firedancer/v%s (%sscheduler:%s)", fd_version_cstr, bundle_enabled ? "jito; " : "", schedule_strategy ) );
+}
+
+static void
 publish_leader_footer( fd_replay_tile_t *        ctx,
                        fd_stem_context_t *       stem,
                        ulong                     slot,
@@ -1603,7 +1584,6 @@ try_become_leader( fd_replay_tile_t *  ctx,
 
   if( FD_LIKELY( ctx->next_leader_slot==ULONG_MAX ||
                  ctx->is_leader ||
-                 /* (!ctx->identity_vote_rooted && ctx->wait_for_vote_to_start_leader) ||  // deprecated */
                  ctx->replay_out->idx==ULONG_MAX ||
                  !ctx->wfs_complete ) ) {
     return 0;
@@ -1763,6 +1743,7 @@ try_become_leader( fd_replay_tile_t *  ctx,
   msg->limits.slot_max_write_cost_per_acct      = cost_tracker->account_cost_limit;
   msg->limits.slot_max_allocated_data_per_block = cost_tracker->data_size_limit;
   msg->limits.slot_max_data_shreds              = bank->f.slot_params.max_shred_idx;
+  msg->limits.slot_max_v1_account_locks         = FD_FEATURE_ACTIVE_BANK( bank, increase_tx_v1_account_lock_limit_96 ) ? MAX_TX_ACCOUNT_LOCKS : MAX_TX_ACCOUNT_LOCKS_V0;
 
   publish_replay_out( ctx, stem, REPLAY_SIG_BECAME_LEADER, sizeof(fd_became_leader_t) );
   metrics_trigger( ctx, reason, reason==FD_METRICS_SAMPLE_REASON_LEADER_START ? msg->slot : end_slot );
@@ -1841,10 +1822,6 @@ replay_block_complete( fd_replay_tile_t *        ctx,
   bank->f.block_id = block_id_ele->dmr;
   fd_banks_mark_bank_frozen( bank );
   bank->block_completed_nanos = fd_clock_tile_now( ctx->clock );
-
-  /**********************************************************************/
-  /* Bank hash comparison, and halt if there's a mismatch after replay  */
-  /**********************************************************************/
 
   /* Must be last so we can measure completion time correctly, even
      though we could technically do this before the hash cmp. */
@@ -2267,12 +2244,8 @@ init_after_snapshot( fd_replay_tile_t *  ctx,
   fd_runtime_update_next_leaders( bank, ctx->runtime_stack );
   fd_runtime_update_leaders( bank, ctx->runtime_stack );
 
-  /* Typically, when we cross an epoch boundary during normal
-     operation, we publish the stake weights for the new epoch.  But
-     since we are starting from a snapshot, we need to publish two
-     epochs worth of stake weights: the previous epoch (which is
-     needed for voting on the current epoch), and the current epoch
-     (which is needed for voting on the next epoch). */
+  /* Publish the current and next epochs at boot.  Normal epoch
+     transitions publish the next epoch only. */
   publish_epoch_info( ctx, stem, bank, 0 );
   publish_epoch_info( ctx, stem, bank, 1 );
   fd_pubkey_t const * leader = fd_multi_epoch_leaders_get_leader_for_slot( ctx->mleaders, bank->f.slot );
@@ -2408,6 +2381,8 @@ process_motor_done( fd_replay_tile_t *                 ctx,
   fd_block_footer_t * footer = ctx->leader_footer;
   fd_memset( footer, 0, sizeof(fd_block_footer_t) );
   footer->block_producer_time_nanos = enforce_nanosecond_clock_bounds( ctx, ctx->leader_bank, (ulong)fd_clock_tile_now( ctx->clock ) );
+  footer->user_agent_len = ctx->leader_user_agent_len;
+  fd_memcpy( footer->user_agent, ctx->leader_user_agent, ctx->leader_user_agent_len );
 
   ulong migration_slot = fd_alpenglow_migration_slot( ctx->leader_bank, ctx->accdb );
   construct_footer_certs( ctx, ctx->leader_bank->f.slot, migration_slot, footer );
@@ -2439,10 +2414,6 @@ boot_genesis( fd_replay_tile_t *        ctx,
      genesis certificate certifies slot 0 with a zero block id. */
   fd_memset( &ctx->initial_block_id, 0, sizeof(fd_hash_t) );
 
-  /* If we are bootstrapping, we can't wait to wait for our identity
-     vote to be rooted as this creates a circular dependency. */
-  ctx->identity_vote_rooted = 1;
-
   ctx->caught_up = 1;
   FD_MGAUGE_SET( REPLAY, IS_CAUGHT_UP, 1UL );
   metrics_trigger( ctx, FD_METRICS_SAMPLE_REASON_CAUGHT_UP, 0UL );
@@ -2471,14 +2442,10 @@ boot_genesis( fd_replay_tile_t *        ctx,
   fd_hash_t const * block_hash = fd_blockhashes_peek_last_hash( &bank->f.block_hash_queue );
   fd_txncache_finalize_fork( ctx->txncache, bank->txncache_fork_id, 0UL, block_hash->uc );
 
-  /* We call this after fd_runtime_read_genesis, which sets up the
-     slot_bank needed in blockstore_init. */
   init_after_snapshot( ctx, stem );
 
   ctx->published_root_slot = 0UL;
   fd_sched_block_add_done( ctx->sched, bank->idx, ULONG_MAX, 0UL );
-
-  bank->f.block_height = 1UL;
 
   ctx->consensus_root          = ctx->initial_block_id;
   ctx->consensus_root_slot     = 0UL;
@@ -2601,13 +2568,6 @@ on_snapshot_message( fd_replay_tile_t *  ctx,
                          "=%lu bank_hash=%s. If you are loading a snapshot from the network, check that the slot matches the "
                          "cluster restart slot.", expected_bank_hash_cstr, snapshot_slot, actual_bank_hash_cstr ));
           }
-          /* Booting at the WFS target does not require our vote to be rooted. */
-          if( FD_UNLIKELY( ctx->wait_for_vote_to_start_leader==FD_BOOLAU_AUTO ) ) {
-            FD_LOG_NOTICE(( "auto-overriding wait_for_vote_to_start_leader to false "
-                            "(WFS target slot %lu, boot slot %lu)",
-                            ctx->wait_for_supermajority_at_slot, snapshot_slot ));
-            ctx->wait_for_vote_to_start_leader = FD_BOOLAU_FALSE;
-          }
           if( FD_LIKELY( !ctx->wfs_complete ) ) {
             FD_LOG_NOTICE(( "waiting for supermajority at snapshot slot %lu", snapshot_slot ));
           }
@@ -2626,7 +2586,6 @@ on_snapshot_message( fd_replay_tile_t *  ctx,
                            "skipping wait for supermajority and bank hash verification",
                            snapshot_slot, ctx->wait_for_supermajority_at_slot ));
           ctx->wfs_complete = 1;
-          ctx->wait_for_vote_to_start_leader = wfs_resolve_leader_gate_auto( ctx->wait_for_vote_to_start_leader );
           break;
         }
         default: {
@@ -2634,10 +2593,6 @@ on_snapshot_message( fd_replay_tile_t *  ctx,
           FD_LOG_CRIT(( "unexpected WFS mode %d (%s) at boot slot %lu",
                         wfs_mode, fd_wfs_mode_str( wfs_mode ), snapshot_slot ));
         }
-      }
-
-      if( FD_UNLIKELY( ctx->wait_for_vote_to_start_leader==FD_BOOLAU_AUTO ) ) {
-        FD_LOG_CRIT(( "wait_for_vote_to_start_leader unresolved (auto) after WFS boot classification" ));
       }
     }
 
@@ -2653,7 +2608,7 @@ on_snapshot_message( fd_replay_tile_t *  ctx,
     fd_hash_t manifest_block_id = ctx->has_manifest_block_id ? ctx->manifest_block_id : ctx->initial_block_id;
 
     FD_TEST( fd_sysvar_cache_validate( bank, ctx->accdb ) );
-    /* Agave zeroes manifest rent_params; reload from sysvar account */
+    /* The manifest rent is unused; load from sysvar account */
     FD_TEST( fd_sysvar_rent_read( ctx->accdb, bank->accdb_fork_id, &bank->f.rent ) );
 
     ctx->consensus_root          = manifest_block_id;
@@ -2692,8 +2647,6 @@ on_snapshot_message( fd_replay_tile_t *  ctx,
     block_id_ele->block_info = fd_block_id( snapshot_slot, manifest_block_id.uc );
     FD_TEST( fd_block_id_map_ele_insert( ctx->block_id_map, block_id_ele, ctx->block_id_arr ) );
 
-    /* We call this after fd_runtime_read_genesis, which sets up the
-       slot_bank needed in blockstore_init. */
     init_after_snapshot( ctx, stem );
 
     long now = fd_log_wallclock();
@@ -2911,8 +2864,7 @@ mark_bank_dead( fd_replay_tile_t *        ctx,
      abandoned flavor.  Exactly one of the two reasons is set.
      A previously PRUNABLE (evicted) bank converted by this walk reports
      here like any other: eviction emits no row, and the sched-drain
-     emission is gated on the state still being PRUNABLE.  Blocks still
-     receiving FECs dedup the slot-completion report via dead_reported. */
+     emission is gated on the state still being PRUNABLE. */
   int abandoned = abandoned_reason!=FD_EVENT_BLOCK_COMPLETED_ABANDONED_REASON_NOT_ABANDONED;
   for( ulong i=0UL; i<dead_idxs_cnt; i++ ) {
     fd_block_id_ele_t * ele = &ctx->block_id_arr[ dead_idxs[ i ] ];
@@ -2992,6 +2944,7 @@ try_replay( fd_replay_tile_t *  ctx,
 #define PROCESS_FEC_OK   1  /* Process FEC set */
 #define PROCESS_FEC_DROP 2  /* Drop FEC set and notify rotor to start redelivery */
 #define PROCESS_FEC_SKIP 3  /* Good to skip this FEC set, drop from dcache */
+#define PROCESS_FEC_FULL 4  /* Wait on sched space or a staging lane, which only an execrp completion frees */
 
 /* live_block_id_ele returns ele if it is backed by a live bank (same
    bank_seq, not PRUNABLE), else NULL.  Map entries outlive their banks
@@ -3029,7 +2982,7 @@ can_process_rotor_fec( fd_replay_tile_t       * ctx,
 
   if( FD_UNLIKELY( !fec->is_leader && fd_sched_can_ingest_cnt( ctx->sched )==0UL ) ) {
     ctx->metrics.sched_full++;
-    return PROCESS_FEC_WAIT;
+    return PROCESS_FEC_FULL;
   }
 
   /* Recovery redelivery re-publishes the entire ancestry path from the
@@ -3181,7 +3134,7 @@ can_process_rotor_fec( fd_replay_tile_t       * ctx,
     int is_new_block = fec->fec_set_idx==fec->update_parent_fec_idx && !fec->is_leader;
     if( FD_UNLIKELY( is_new_block ) ) {
       ctx->metrics.banks_full++;
-      if( FD_UNLIKELY( fd_sched_is_drained( ctx->sched ) && !ctx->snapmk.active ) ) *evict_banks_out = 1; /* see can_process_fec */
+      if( FD_UNLIKELY( fd_sched_is_drained( ctx->sched ) && !ctx->snapmk.active ) ) *evict_banks_out = 1; /* see can_process_rotor_fec */
       return PROCESS_FEC_WAIT;
     }
   }
@@ -3192,7 +3145,7 @@ can_process_rotor_fec( fd_replay_tile_t       * ctx,
      lane. */
   if( FD_UNLIKELY( fec->fec_set_idx==0U && !fec->is_leader && fd_sched_fec_waits_for_lane( ctx->sched, parent_bank_idx, 1 ) ) ) {
     ctx->metrics.lane_wait++;
-    return PROCESS_FEC_WAIT;
+    return PROCESS_FEC_FULL;
   }
 
   /* Otherwise, banks may not be full, so we can always create a new
@@ -3319,12 +3272,6 @@ try_advance_published_root( fd_replay_tile_t *  ctx,
   FD_TEST( published_root_bank );
   ulong published_root_block_height = published_root_bank->f.block_height;
   ulong consensus_root_block_height = target_bank->f.block_height;
-
-  /* If the identity vote has been seen on a bank that should be rooted,
-     then we are now ready to produce blocks. */
-  if( FD_UNLIKELY( !ctx->identity_vote_rooted ) ) {
-    if( target_bank->f.identity_vote_idx==ctx->identity_idx ) ctx->identity_vote_rooted = 1;
-  }
 
   ulong advanceable_root_idx = ULONG_MAX;
   if( FD_UNLIKELY( !fd_banks_advance_root_prepare( ctx->banks, target_bank->idx, &advanceable_root_idx ) ) ) {
@@ -3570,19 +3517,6 @@ process_exec_task_done( fd_replay_tile_t *          ctx,
       ulong max_compute_units = fd_cost_tracker_store_peek( fd_bank_cost_tracker( bank ), bank->cost_tracker_fork_id )->block_cost_limit;
       fd_cost_tracker_store_unpin( fd_bank_cost_tracker( bank ), bank->cost_tracker_fork_id );
 
-      if( FD_UNLIKELY( !ctx->identity_vote_rooted ) ) {
-        /* Query the txn signature against our recently generated vote
-           txn signatures.  If the query is successful, then we have
-           seen our own vote transaction land and this should be marked
-           in the bank.  We go through this exercise until we've seen
-           our vote rooted. */
-        fd_txn_p_t * txn_p = fd_sched_get_txn( ctx->sched, txn_idx );
-
-        fd_pubkey_t * identity_pubkey_out = NULL;
-        if( fd_vote_tracker_query_sig( ctx->vote_tracker, fd_type_pun_const( txn_p->payload+TXN( txn_p )->signature_off ), &identity_pubkey_out ) && fd_pubkey_eq( identity_pubkey_out, ctx->identity_pubkey ) ) {
-          bank->f.identity_vote_idx = ctx->identity_idx;
-        }
-      }
       if( FD_UNLIKELY( !msg->txn_exec->is_committable && bank->state!=FD_BANK_STATE_DEAD) ) {
         /* Every transaction in a valid block has to execute.
            Otherwise, we should mark the block as dead.  Non-committable
@@ -3748,8 +3682,7 @@ process_exec_task_done( fd_replay_tile_t *          ctx,
 
 }
 
-/* Essentially an inlined version of try_process_fec that reads off the
-   dcache directly, instead of the reasm out_queue.
+/* Processes a FEC set directly from the rotor dcache.
    All FECs processed by this function must be safe to be forever
    removed from the dcache. */
 static void
@@ -4308,8 +4241,27 @@ returnable_frag( fd_replay_tile_t *  ctx,
         default: break;
         }
       } else if( FD_UNLIKELY( sig==FD_VOTOR_SIG_PARENT_READY ) ) {
-        fd_votor_parent_ready_t const * pr = fd_chunk_to_laddr( ctx->in[ in_idx ].mem, chunk );
-        ctx->votor_parent_ready_slot = fd_ulong_max( ctx->votor_parent_ready_slot, pr->slot );
+        fd_votor_parent_ready_t const * parent_ready = fd_chunk_to_laddr( ctx->in[ in_idx ].mem, chunk );
+        ctx->votor_parent_ready_slot = fd_ulong_max( ctx->votor_parent_ready_slot, parent_ready->slot );
+      } else if( FD_UNLIKELY( sig==FD_VOTOR_SIG_SKIP_TIMEOUT ) ) {
+        fd_votor_skip_timeout_t const * skip_timeout = fd_chunk_to_laddr( ctx->in[ in_idx ].mem, chunk );
+        if( FD_UNLIKELY( skip_timeout->slot<=ctx->votor_final->slot ) ) break;
+        for( ulong idx=0UL; idx<ctx->block_id_len; idx++ ) {
+          fd_block_id_ele_t const * ele  = &ctx->block_id_arr[ idx ];
+          fd_bank_t *               bank = fd_banks_bank_query( ctx->banks, idx );
+          if( FD_LIKELY( ele->slot!=skip_timeout->slot || !bank || bank->bank_seq!=ele->bank_seq || bank->is_leader || bank->state!=FD_BANK_STATE_REPLAYABLE ) ) continue;
+          fd_sched_block_abandon( ctx->sched, idx, FD_SCHED_ABANDON_DISCARDED );
+          ulong dead_idxs_cnt = 0UL;
+          fd_banks_mark_bank_dead( ctx->banks, idx, ctx->dead_idxs, &dead_idxs_cnt );
+          for( ulong i=0UL; i<dead_idxs_cnt; i++ ) {
+            fd_block_id_ele_t * dead = &ctx->block_id_arr[ ctx->dead_idxs[ i ] ];
+            if( FD_LIKELY( fd_block_id_map_ele_query( ctx->block_id_map, &dead->block_info, NULL, ctx->block_id_arr )==dead ) ) FD_TEST( fd_block_id_map_ele_remove( ctx->block_id_map, &dead->block_info, NULL, ctx->block_id_arr ) );
+            timing_slot_release( ctx, ctx->dead_idxs[ i ] );
+            report_block_incomplete( ctx, dead->slot, dead->block_id_seen ? &dead->dmr : &dead->latest_mr, fd_banks_bank_query( ctx->banks, ctx->dead_idxs[ i ] ),
+                                     FD_EVENT_BLOCK_COMPLETED_DEAD_REASON_NOT_DEAD, FD_EVENT_BLOCK_COMPLETED_ABANDONED_REASON_PRUNED );
+          }
+        }
+        try_prune_sched( ctx );
       } else if( FD_UNLIKELY( sig==FD_VOTOR_SIG_QUORUM ) ) {
         fd_votor_quorum_t const * quorum = fd_chunk_to_laddr( ctx->in[ in_idx ].mem, chunk );
         if( FD_UNLIKELY( quorum->kind==FD_VOTOR_QUORUM_KIND_IMPLICITLY_FINALIZED ) ) {
@@ -4363,7 +4315,7 @@ returnable_frag( fd_replay_tile_t *  ctx,
         if( FD_LIKELY( res==PROCESS_FEC_OK ) ) {
           ctx->drain_rotor_fecs = 0; /* chain re-established, resume */
         }
-        else if( res!=PROCESS_FEC_WAIT ) return 0; /* swallow DROPs/SKIPs, do evict_banks if needed */
+        else if( res!=PROCESS_FEC_WAIT && res!=PROCESS_FEC_FULL ) return 0; /* swallow DROPs/SKIPs, do evict_banks if needed */
       }
 
       switch( res ) {
@@ -4378,6 +4330,13 @@ returnable_frag( fd_replay_tile_t *  ctx,
           return 0;
         }
         case PROCESS_FEC_SKIP: { return 0; }
+        case PROCESS_FEC_FULL: {
+          /* The stem may park until an execrp completion frag frees
+             space.  Keep polling instead while an accdb request is
+             pending (it rings no one when done) or while sched owes
+             polls that free space without a completion. */
+          return ( fd_accdb_requests_pending( ctx->accdb ) || fd_sched_owes_poll( ctx->sched ) ) ? 1 : 2;
+        }
         case PROCESS_FEC_WAIT: {
           /* queue an eviction, then retry the frag. */
           if( FD_UNLIKELY( evict_banks ) ) {
@@ -4448,6 +4407,7 @@ returnable_frag( fd_replay_tile_t *  ctx,
 #undef PROCESS_FEC_DROP
 #undef PROCESS_FEC_WAIT
 #undef PROCESS_FEC_SKIP
+#undef PROCESS_FEC_FULL
 #undef PROCESS_FEC_OK
 
 static inline fd_replay_out_link_t
@@ -4484,7 +4444,6 @@ privileged_init( fd_topo_t const *      topo,
   if( FD_UNLIKELY( !strcmp( tile->replay.identity_key_path, "" ) ) ) FD_LOG_ERR(( "identity_key_path not set" ));
 
   ctx->identity_pubkey[ 0 ] = *(fd_pubkey_t const *)fd_type_pun_const( fd_keyload_load( tile->replay.identity_key_path, /* pubkey only: */ 1 ) );
-  ctx->identity_idx         = 0UL;
   ctx->voter_rank_cached    = 0;
   ctx->identity_dirty       = 0;
 
@@ -4515,7 +4474,6 @@ privileged_init( fd_topo_t const *      topo,
 
   FD_TEST( fd_rng_secure( &ctx->rng_seed,             sizeof(ctx->rng_seed) ) );
   FD_TEST( fd_rng_secure( &ctx->blockhash_seed,       sizeof(ulong) )         );
-  FD_TEST( fd_rng_secure( &ctx->vote_tracker_seed,    sizeof(ulong) )         );
   FD_TEST( fd_rng_secure( &ctx->block_id_map_seed,    sizeof(ulong) )         );
   FD_TEST( fd_rng_secure( &ctx->bhm_map_seed,         sizeof(ulong) )         );
   FD_TEST( fd_rng_secure( &ctx->initial_block_id,     sizeof(fd_hash_t) )     );
@@ -4561,7 +4519,6 @@ unprivileged_init( fd_topo_t const *      topo,
   void * recp_stats_mem     = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_reception_stats_t),       sizeof(fd_reception_stats_t)*tile->replay.max_live_slots );
   void * sched_mem          = FD_SCRATCH_ALLOC_APPEND( l, fd_sched_align(),                    fd_sched_footprint( tile->replay.sched_depth, tile->replay.max_live_slots, tile->replay.max_shreds_per_block, tile->replay.max_txn_per_slot ) );
   void * lthash_rec_keys    = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_pubkey_t),                FD_SCHED_LTHASH_START_WRITES_MAX*sizeof(fd_pubkey_t) );
-  void * vote_tracker_mem   = FD_SCRATCH_ALLOC_APPEND( l, fd_vote_tracker_align(),             fd_vote_tracker_footprint() );
   void * _capture_ctx       = FD_SCRATCH_ALLOC_APPEND( l, fd_capture_ctx_align(),              fd_capture_ctx_footprint() );
   void * dump_proto_ctx_mem = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_dump_proto_ctx_t),        sizeof(fd_dump_proto_ctx_t) );
   void * block_completed_ev = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_event_block_completed_t), sizeof(fd_event_block_completed_t) );
@@ -4662,6 +4619,10 @@ unprivileged_init( fd_topo_t const *      topo,
     }
   }
 
+  /* The bundle tile runs whenever it is configured, even when the
+     crank above is off for want of a vote account. */
+  leader_user_agent_init( ctx, tile->replay.bundle.enabled, tile->replay.schedule_strategy );
+
   FD_TEST( tile->replay.enable_features_cnt<=sizeof(ctx->enable_features)/sizeof(ctx->enable_features[0]) );
   ctx->enable_features_cnt = tile->replay.enable_features_cnt;
   for( ulong i=0UL; i<tile->replay.enable_features_cnt; i++ ) {
@@ -4746,13 +4707,6 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->footer_end            = footer_end_mem;
   ctx->rewards_in_flight_cnt = 0UL;
 
-  ctx->vote_tracker = fd_vote_tracker_join( fd_vote_tracker_new( vote_tracker_mem, ctx->vote_tracker_seed ) );
-  FD_TEST( ctx->vote_tracker );
-
-  ctx->identity_vote_rooted = 0;
-
-  ctx->wait_for_vote_to_start_leader = tile->replay.wait_for_vote_to_start_leader;
-
   ctx->wfs_hash_is_zero = !memcmp( tile->replay.wait_for_supermajority_with_bank_hash.uc, ((fd_hash_t){0}).uc, sizeof(fd_hash_t) );
   ctx->wfs_enabled = fd_wfs_configured( tile->replay.wait_for_supermajority_at_slot,
                                         ctx->wfs_hash_is_zero,
@@ -4760,11 +4714,6 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->wait_for_supermajority_at_slot = tile->replay.wait_for_supermajority_at_slot;
   ctx->expected_bank_hash = tile->replay.wait_for_supermajority_with_bank_hash;
   ctx->wfs_complete = !ctx->wfs_enabled;
-
-  /* With WFS, auto is resolved at boot instead (on_snapshot_message). */
-  if( FD_UNLIKELY( !ctx->wfs_enabled ) ) {
-    ctx->wait_for_vote_to_start_leader = wfs_resolve_leader_gate_auto( ctx->wait_for_vote_to_start_leader );
-  }
 
   ctx->mleaders = fd_multi_epoch_leaders_join( fd_multi_epoch_leaders_new( ctx->mleaders_mem ) );
   FD_TEST( ctx->mleaders );
@@ -5020,7 +4969,7 @@ during_housekeeping( fd_replay_tile_t * ctx ) {
    input poll, except REPLAY_SIG_SLOT_STATES, which adds one to each. */
 #define STEM_BURST (fd_ulong_max( 5UL, FD_EXECRP_SIGVERIFY_SIG_PARA+2UL ))
 
-/* Housekeeping interval in ticks, tuned independently of output-link
+/* Housekeeping interval in nanoseconds, tuned independently of output-link
    depths. */
 #define STEM_LAZY ((long)36865)
 

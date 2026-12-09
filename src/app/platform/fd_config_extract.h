@@ -2,8 +2,18 @@
 #define HEADER_fd_src_app_platform_fd_config_extract_h
 
 #include "../../util/fd_util.h"
-#include "../../util/fd_boolau.h"
 #include "../../util/pod/fd_pod.h"
+
+/* Values fdctl_cfg_get_boolau stores: true/false and "auto" */
+#define FD_BOOLAU_FALSE (0)
+#define FD_BOOLAU_TRUE  (1)
+#define FD_BOOLAU_AUTO  (2)
+
+/* Values fdctl_cfg_get_boolaf stores: true/false, "auto" and "force" */
+#define FD_BOOLAF_FALSE (0)
+#define FD_BOOLAF_TRUE  (1)
+#define FD_BOOLAF_AUTO  (2)
+#define FD_BOOLAF_FORCE (3)
 
 FD_PROTOTYPES_BEGIN
 
@@ -112,7 +122,7 @@ fdctl_cfg_get_bool( int *                 out,
   return 1;
 }
 
-/* Handles true, false, "true", "false" and "auto" */
+/* Handles true/false, "true"/"false" and "auto" */
 static inline int
 fdctl_cfg_get_boolau( int *                 out,
                       ulong                 out_sz FD_PARAM_UNUSED,
@@ -131,6 +141,35 @@ fdctl_cfg_get_boolau( int *                 out,
       return 1;
     }
     FD_LOG_WARNING(( "invalid value of `%s` entered for `%s`, must be true, false or auto. ",
+                     info_val, path ));
+    return 0;
+  }
+  return fdctl_cfg_get_bool( out, out_sz, info, path );
+}
+
+/* Handles true/false, "true"/"false", "auto" and "force" (force "true"
+   even on potentially unsafe setups) */
+static inline int
+fdctl_cfg_get_boolaf( int *                 out,
+                      ulong                 out_sz FD_PARAM_UNUSED,
+                      fd_pod_info_t const * info,
+                      char const *          path ) {
+  if( info->val_type==FD_POD_VAL_TYPE_CSTR ) {
+    char const * info_val = (char const *)info->val;
+    if( !strcmp( info_val, "auto"  ) ) {
+      *out = FD_BOOLAF_AUTO;
+      return 1;
+    } else if( !strcmp( info_val, "true"  ) ) {
+      *out = FD_BOOLAF_TRUE;
+      return 1;
+    } else if( !strcmp( info_val, "false" ) ) {
+      *out = FD_BOOLAF_FALSE;
+      return 1;
+    } else if( !strcmp( info_val, "force" ) ) {
+      *out = FD_BOOLAF_FORCE;
+      return 1;
+    }
+    FD_LOG_WARNING(( "invalid value of `%s` entered for `%s`, must be true, false, auto or force.",
                      info_val, path ));
     return 0;
   }

@@ -375,17 +375,14 @@ fd_directly_invoke_loader_v3_deploy_checks( fd_bank_t const *    bank,
     runtime_stack->bpf_migration->progcache_validate.rodata );
   if( FD_UNLIKELY( !prog ) ) return 1;
 
-  fd_sbpf_syscalls_t _syscalls[ FD_SBPF_SYSCALLS_SLOT_CNT ];
-  fd_sbpf_syscalls_t * syscalls = fd_sbpf_syscalls_join( fd_sbpf_syscalls_new( _syscalls ) );
-  if( FD_UNLIKELY( !syscalls ) ) return 1;
-  if( FD_UNLIKELY( fd_vm_syscall_register_slot( syscalls, slot, features, /* is_deploy */ 1 )!=FD_VM_SUCCESS ) ) return 1;
+  uint syscall_set = fd_vm_syscall_set( slot, features, /* is_deploy */ 1 );
 
   /* fd_sbpf_program_load checks */
   if( FD_UNLIKELY( fd_sbpf_program_load(
     prog,
     elf,
     elf_sz,
-    syscalls,
+    syscall_set,
     &loader_config,
     runtime_stack->bpf_migration->progcache_validate.programdata,
     sizeof(runtime_stack->bpf_migration->progcache_validate.programdata) ) ) ) return 1;
@@ -407,16 +404,12 @@ fd_directly_invoke_loader_v3_deploy_checks( fd_bank_t const *    bank,
                    prog->entry_pc,
                    prog->calldests,
                    elf_info->sbpf_version,
-                   syscalls,
                    NULL,
                    NULL,
                    NULL,
                    0U,
                    NULL,
                    0,
-                   FD_FEATURE_ACTIVE( slot, features, account_data_direct_mapping ),
-                   FD_FEATURE_ACTIVE( slot, features, syscall_parameter_address_restrictions ),
-                   FD_FEATURE_ACTIVE( slot, features, virtual_address_space_adjustments ),
                    0,
                    (ulong[ FD_VM_REG_CNT ]){ 0 } );
   if( FD_UNLIKELY( !vm ) ) return 1;
