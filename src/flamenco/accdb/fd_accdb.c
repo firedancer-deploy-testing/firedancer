@@ -1773,14 +1773,15 @@ acc_unlink( fd_accdb_t * accdb,
    there is no scan to merge offsets into; instead each entry has a hold
    word (fd_accdb_delta_t), and rooting superseding the version hands
    it over there (incr_hold): the record's file offset goes into the
-   hold word, compaction leaves the record's partition alone until DONE
-   (incr_held, background_compact), and the version is freed.  The
-   producer claims the entry (fd_accdb_shmem_incr_take) right before it
-   reads it, by offset if it was handed over, else from the index, where
-   rooting keeps it (a claimed entry is not handed over) until the
-   producer is done (fd_accdb_shmem_incr_emitted).  A version only in a
-   cache line, or in a partition compaction already started, is kept
-   too.  DONE frees what was kept, as for a full snapshot. */
+   hold word and the version is freed.  Compaction treats a record a
+   hold word points at as live: it relocates it and moves the hold word
+   along (background_compact; incr_held marks the partitions that may
+   have one).  The producer claims the entry and reads the version in
+   one epoch section (fd_accdb_read_one_incr): by offset if it was
+   handed over, else from the index, where rooting keeps it (a claimed
+   entry is not handed over) until the producer is done
+   (fd_accdb_shmem_incr_emitted).  A version only in a cache line is
+   kept too.  DONE frees what was kept, as for a full snapshot. */
 
 static inline uint
 chain_idx( fd_accdb_t *  accdb,
@@ -1909,6 +1910,31 @@ snap_spill( fd_accdb_t *               accdb,
   return 1;
 }
 
+static inline void
+incr_held_set( fd_accdb_shmem_t * shmem,
+               ulong              p ) {
+  if( FD_UNLIKELY( !fd_accdb_shmem_incr_held( shmem, p ) ) ) FD_ATOMIC_FETCH_AND_OR( &shmem->incr_held[ p>>6 ], 1UL<<(p&63UL) );
+}
+
+/* incr_hold_find returns the hold word of the running incremental's
+   delta entry for pubkey if it points at the record at file offset
+   off (the record is live for the incremental), else NULL. */
+
+static ulong *
+incr_hold_find( fd_accdb_t *  accdb,
+                uchar const * pubkey,
+                ulong         off ) {
+  fd_accdb_shmem_t * shmem = accdb->shmem;
+  fd_accdb_delta_t const * pool = accdb->delta.pool;
+  for( uint cur=accdb->delta.chains[ delta_chain( shmem, pubkey ) ]; cur!=UINT_MAX; cur=pool[ cur ].next ) {
+    if( memcmp( pool[ cur ].pubkey, pubkey, 32UL ) ) continue;
+    if( (ulong)cur>=shmem->incr_ele_total ) return NULL;
+    ulong * hold = fd_accdb_shmem_delta_hold( shmem )+cur;
+    return FD_VOLATILE_CONST( *hold )==FD_ACCDB_DELTA_HOLD( shmem->incr_seq, off ) ? hold : NULL;
+  }
+  return NULL;
+}
+
 /* incr_hold hands version m, the one delta entry delta_idx holds for
    the running incremental, over by its hold word ("Snapshot spill").
    Returns 1 if m may be freed (handed over, or the producer is done
@@ -1931,11 +1957,10 @@ incr_hold( fd_accdb_t *               accdb,
 
   ulong off = fd_accdb_acc_offset( m );
   if( FD_UNLIKELY( !FD_ACCDB_OFF_CLEAN( off ) ) ) return 0;  /* only in a line */
-  ulong p = off/shmem->partition_sz;
-  fd_accdb_partition_t const * part = partition_pool_ele( accdb->partition_pool, p );
-  if( FD_UNLIKELY( part->compacting_now ) ) return 0;      /* compaction may be past it */
-
-  if( FD_UNLIKELY( !fd_accdb_shmem_incr_held( shmem, p ) ) ) FD_ATOMIC_FETCH_AND_OR( &shmem->incr_held[ p>>6 ], 1UL<<(p&63UL) );
+  /* A partition compaction is partway through is fine: it relocated
+     the record already (it was live by index entry then), or finds it
+     by hold word later (same thread, between compaction steps). */
+  incr_held_set( shmem, off/shmem->partition_sz );
   if( FD_UNLIKELY( FD_ATOMIC_CAS( hold, h, FD_ACCDB_DELTA_HOLD( seq, off ) )!=h ) ) return 0; /* claimed meanwhile */
   shmem->incr_hold_cnt++;
   return 1;
@@ -2093,7 +2118,7 @@ snap_end( fd_accdb_t * accdb ) {
   FD_VOLATILE( shmem->snap_gen ) = UINT_MAX;
   FD_COMPILER_MFENCE();
   shmem->snap_incr = 0U;
-  memset( shmem->incr_held, 0, sizeof(shmem->incr_held) ); /* compaction resumes */
+  memset( shmem->incr_held, 0, sizeof(shmem->incr_held) );
 }
 
 /* fork_slot_defer chains a retired fork pool slot onto the deferred
@@ -2600,27 +2625,16 @@ background_compact( fd_accdb_t * accdb,
 
   /* The snapshot producer finds records by exact offset ("Snapshot
      spill").  A full snapshot's disk scan: hold the partitions it has
-     not scanned.  An incremental: move the partitions with records
-     handed over to it to the back (one not started yet: rooting does
-     not hand over records of a partition being compacted). */
-  if( FD_UNLIKELY( FD_VOLATILE_CONST( accdb->shmem->snap_gen )!=UINT_MAX ) ) {
-    ulong p = partition_pool_idx( accdb->partition_pool, compact );
-    if( FD_LIKELY( !accdb->shmem->snap_incr ) ) {
-      if( FD_UNLIKELY( !fd_accdb_shmem_snap_is_scanned( accdb->shmem, p ) ) ) {
-        FD_COMPILER_MFENCE();
-        FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
-        return;
-      }
-    } else if( FD_UNLIKELY( !compact->compacting_now && fd_accdb_shmem_incr_held( accdb->shmem, p ) ) ) {
-      fd_spinlock_acquire( &accdb->shmem->partition_lock );
-      compaction_dlist_ele_pop_head ( accdb->compaction_dlist[ src_layer ], accdb->partition_pool );
-      compaction_dlist_ele_push_tail( accdb->compaction_dlist[ src_layer ], compact, accdb->partition_pool );
-      fd_spinlock_release( &accdb->shmem->partition_lock );
-      FD_COMPILER_MFENCE();
-      FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
-      return;
-    }
+     not scanned.  An incremental's handed-over records are relocated
+     below like live ones (incr_reloc). */
+  if( FD_UNLIKELY( FD_VOLATILE_CONST( accdb->shmem->snap_gen )!=UINT_MAX && !accdb->shmem->snap_incr &&
+                   !fd_accdb_shmem_snap_is_scanned( accdb->shmem, partition_pool_idx( accdb->partition_pool, compact ) ) ) ) {
+    FD_COMPILER_MFENCE();
+    FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
+    return;
   }
+  int incr_reloc = FD_VOLATILE_CONST( accdb->shmem->snap_gen )!=UINT_MAX && accdb->shmem->snap_incr &&
+                   fd_accdb_shmem_incr_held( accdb->shmem, partition_pool_idx( accdb->partition_pool, compact ) );
 
   *charge_busy = 1;
 
@@ -2660,7 +2674,8 @@ background_compact( fd_accdb_t * accdb,
   if( FD_UNLIKELY( !span ) ) FD_LOG_ERR(( "accounts database is corrupt, record at offset %lu larger than %lu bytes",
                                           compact_base+compact->compaction_offset, FD_ACCDB_BOUNCE_SZ ));
 
-  fd_accdb_accmeta_t * live_accmeta[ IOV_MAX ];
+  fd_accdb_accmeta_t * live_accmeta[ IOV_MAX ]; /* NULL: live by hold word live_hold */
+  ulong *              live_hold   [ IOV_MAX ];
   ulong                live_packed [ IOV_MAX ];
   ulong                live_src    [ IOV_MAX ];
   ulong                live_sz     [ IOV_MAX ];
@@ -2690,9 +2705,15 @@ background_compact( fd_accdb_t * accdb,
     }
 
     ulong record_sz = sizeof(fd_accdb_disk_meta_t) + (ulong)FD_ACCDB_DISK_DATA_LEN( meta->size );
-    if( FD_UNLIKELY( !accmeta ) ) compact->compaction_dead_records++; /* index entry gone, extent is garbage */
+    ulong * hold    = NULL;
+    if( FD_UNLIKELY( !accmeta && incr_reloc && meta->generation<=accdb->shmem->snap_gen ) ) {
+      hold          = incr_hold_find( accdb, meta->pubkey, compact_base+compact->compaction_offset+off );
+      source_packed = hold ? *hold : 0UL;
+    }
+    if( FD_UNLIKELY( !accmeta && !hold ) ) compact->compaction_dead_records++; /* index entry gone, extent is garbage */
     else {
       live_accmeta[ live_cnt ] = accmeta;
+      live_hold   [ live_cnt ] = hold;
       live_packed [ live_cnt ] = source_packed;
       live_src    [ live_cnt ] = off;
       live_sz     [ live_cnt ] = record_sz;
@@ -2753,6 +2774,19 @@ background_compact( fd_accdb_t * accdb,
          compaction reclaims it.  The full packed offset_fork is CASed
          so the fork_id is preserved. */
       ulong new_packed = ( live_packed[ i ] & ~FD_ACCDB_OFF_MASK ) | ( live_dst[ i ] & FD_ACCDB_OFF_MASK );
+      if( FD_UNLIKELY( !live_accmeta[ i ] ) ) {
+        /* Live for the incremental only: move its hold word along (the
+           producer may have claimed the old offset meanwhile: then its
+           epoch keeps this partition until it read it).  Either way the
+           copy is garbage once the incremental ends, and nothing frees
+           it then: account it freed now (only a compaction trigger;
+           liveness is by hold word). */
+        if( FD_LIKELY( FD_ATOMIC_CAS( live_hold[ i ], live_packed[ i ], new_packed )==live_packed[ i ] ) ) {
+          incr_held_set( accdb->shmem, live_dst[ i ]/accdb->shmem->partition_sz );
+        }
+        fd_accdb_shmem_bytes_freed( accdb->shmem, live_dst[ i ], live_sz[ i ] );
+        continue;
+      }
 #if FD_HAS_RACESAN
       fd_memcpy( fd_accdb_dbg_reloc_pubkey, live_accmeta[ i ]->key.pubkey, 32UL );
       fd_accdb_dbg_reloc_dest = live_dst[ i ];
@@ -3560,15 +3594,17 @@ fd_accdb_read_one_snap( fd_accdb_t *  accdb,
   return result;
 }
 
-int
-fd_accdb_read_snap_off( fd_accdb_t *  accdb,
-                        ulong         off,
-                        uchar const * pubkey,
-                        ulong *       out_lamports,
-                        int *         out_executable,
-                        uchar *       out_owner,
-                        uchar *       out_data,
-                        ulong *       out_data_len ) {
+/* read_off reads the record of pubkey at file offset off. */
+
+static int
+read_off( fd_accdb_t *  accdb,
+          ulong         off,
+          uchar const * pubkey,
+          ulong *       out_lamports,
+          int *         out_executable,
+          uchar *       out_owner,
+          uchar *       out_data,
+          ulong *       out_data_len ) {
   fd_accdb_disk_meta_t meta[1];
   read_full( accdb, off, meta, sizeof(fd_accdb_disk_meta_t) );
   FD_CHECK_CRIT( !memcmp( meta->pubkey, pubkey, 32UL ), "handed over record is not the account's" );
@@ -3580,6 +3616,33 @@ fd_accdb_read_snap_off( fd_accdb_t *  accdb,
   *out_executable = !!( meta->size & FD_ACCDB_DISK_SIZE_EXEC_BIT );
   *out_data_len   = data_len;
   return FD_ACCDB_READ_ONE_NOCACHE_DISK;
+}
+
+int
+fd_accdb_read_one_incr( fd_accdb_t *  accdb,
+                        uint          snap_gen,
+                        ulong         delta_idx,
+                        uchar const * pubkey,
+                        ulong *       out_lamports,
+                        int *         out_executable,
+                        uchar *       out_owner,
+                        uchar *       out_data,
+                        ulong *       out_data_len ) {
+  /* The epoch before the claim: compaction may relocate a handed-over
+     record meanwhile, and frees its old partition only after the
+     epochs that could have claimed the old offset drain. */
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( *accdb->my_epoch_slot ) = FD_VOLATILE_CONST( accdb->shmem->epoch );
+  FD_HW_MFENCE();
+
+  int   result;
+  ulong off = fd_accdb_shmem_incr_take( accdb->shmem, delta_idx );
+  if( off!=ULONG_MAX ) result = read_off( accdb, off, pubkey, out_lamports, out_executable, out_owner, out_data, out_data_len );
+  else                 result = read_copy( accdb, snap_lookup( accdb, snap_gen, pubkey ), out_lamports, out_executable, out_owner, out_data, out_data_len );
+
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
+  return result;
 }
 
 void

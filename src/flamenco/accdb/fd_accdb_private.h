@@ -721,8 +721,8 @@ struct fd_accdb_shmem_private {
      incr_ele_total delta entries the incremental holds (entries are
                     bump allocated: the later ones are for the next).
      incr_hold_cnt  versions handed over by hold word (stats).
-     incr_held      bit p: partition p has a record handed over by hold
-                    word.  Compaction leaves it until DONE. */
+     incr_held      bit p: partition p may have a record a hold word
+                    points at (compaction checks only those). */
 
   uint  snap_gen;
   uint  snap_visit;
@@ -923,13 +923,26 @@ fd_accdb_shmem_delta_hold( fd_accdb_shmem_t const * shmem ) {
   return (ulong *)( (ulong)shmem + shmem->delta.hold_off );
 }
 
-/* fd_accdb_shmem_incr_take is called by the producer of the running
-   incremental before it reads the version delta entry idx<
-   incr_ele_total holds (fd_accdb.c "Snapshot spill").  Returns the file
-   offset of the version's record if rooting freed it and handed it
-   over, else ULONG_MAX: read it from the index (fd_accdb_read_one_snap),
-   where rooting keeps it until fd_accdb_shmem_incr_emitted.  Takes an
-   entry once. */
+/* fd_accdb_shmem_incr_peek returns the file offset of the record
+   rooting handed over for delta entry idx<incr_ele_total of the
+   running incremental, or ULONG_MAX.  A hint (compaction may move it):
+   to order reads by. */
+
+static inline ulong
+fd_accdb_shmem_incr_peek( fd_accdb_shmem_t const * shmem,
+                          ulong                    idx ) {
+  ulong h = FD_VOLATILE_CONST( fd_accdb_shmem_delta_hold( shmem )[ idx ] );
+  ulong o = FD_ACCDB_DELTA_HOLD_OFF( h );
+  return FD_ACCDB_DELTA_HOLD_SEQ( h )==FD_VOLATILE_CONST( shmem->incr_seq ) &&
+         o!=FD_ACCDB_DELTA_TAKEN && o!=FD_ACCDB_DELTA_EMITTED ? o : ULONG_MAX;
+}
+
+/* fd_accdb_shmem_incr_take claims delta entry idx<incr_ele_total of
+   the running incremental (fd_accdb.c "Snapshot spill"), inside an
+   epoch section (fd_accdb_read_one_incr).  Returns the file offset of
+   the version's record if rooting freed it and handed it over, else
+   ULONG_MAX: read it from the index, where rooting keeps it until
+   fd_accdb_shmem_incr_emitted.  Takes an entry once. */
 
 static inline ulong
 fd_accdb_shmem_incr_take( fd_accdb_shmem_t * shmem,

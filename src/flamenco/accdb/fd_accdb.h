@@ -539,14 +539,17 @@ fd_accdb_read_one_snap( fd_accdb_t *  accdb,
                         uchar *       out_data,
                         ulong *       out_data_len );
 
-/* fd_accdb_read_snap_off reads the record of pubkey at file offset
-   off, one rooting handed over to the running incremental
-   (fd_accdb_shmem_incr_take).  Returns FD_ACCDB_READ_ONE_NOCACHE_DISK.
-   Read-only joins may call it. */
+/* fd_accdb_read_one_incr reads the version of pubkey, delta entry
+   delta_idx, that the running incremental of root generation snap_gen
+   holds: claims the entry (fd_accdb_shmem_incr_take), and reads the
+   record rooting handed over, or the version from the index.  Call
+   fd_accdb_shmem_incr_emitted after.  Returns FD_ACCDB_READ_ONE_
+   NOCACHE_*.  Read-only joins may call it. */
 
 int
-fd_accdb_read_snap_off( fd_accdb_t *  accdb,
-                        ulong         off,
+fd_accdb_read_one_incr( fd_accdb_t *  accdb,
+                        uint          snap_gen,
+                        ulong         delta_idx,
                         uchar const * pubkey,
                         ulong *       out_lamports,
                         int *         out_executable,

@@ -3555,8 +3555,8 @@ test_snapshot_spill( void ) {
 
 /* test_snapshot_incr: an incremental of root R holds, per delta entry
    present at START, the version with generation<=R.  Superseding it
-   hands its record over by hold word (version freed, offset readable,
-   its partition left to compaction until DONE); an entry the producer
+   hands its record over by hold word (version freed, offset readable;
+   compaction relocates it and moves the hold word); an entry the producer
    claimed first keeps its version in the index until emitted; entries
    added after START are not held; the next incremental starts clean. */
 
@@ -3603,8 +3603,12 @@ test_snapshot_incr( void ) {
   ulong off0 = fd_accdb_acc_offset( m0 );
   FD_TEST( FD_ACCDB_OFF_CLEAN( off0 ) );
 
-  /* The producer claims account 1 before rooting supersedes it */
-  FD_TEST( fd_accdb_shmem_incr_take( shmem, didx[ 1 ] )==ULONG_MAX );
+  /* The producer claims account 1 before rooting supersedes it (reads
+     it from the index) */
+  static uchar buf[ KEEP_REC_SZ ];
+  ulong lamports; int exec; uchar owner[ 32UL ]; ulong data_len;
+  FD_TEST( fd_accdb_read_one_incr( accdb, gen, didx[ 1 ], keys[ 1 ], &lamports, &exec, owner, buf, &data_len )!=FD_ACCDB_READ_ONE_NOCACHE_MISS );
+  FD_TEST( lamports==21UL && buf[ 0 ]==0x21 );
 
   /* Rooting supersedes 0, 1 and 3 (3 is not in the delta set at START) */
   ulong total0 = fd_accdb_shmetrics( accdb )->accounts_total;
@@ -3613,30 +3617,30 @@ test_snapshot_incr( void ) {
   FD_TEST( fd_accdb_shmetrics( accdb )->accounts_total==total0+1UL ); /* 0's and 3's freed, 1 kept */
   FD_TEST( !snap_find( shmem, keys[ 0 ], 20UL ) );
   FD_TEST(  snap_find( shmem, keys[ 1 ], 21UL ) );
-  FD_TEST( FD_ACCDB_DELTA_HOLD_OFF( hold[ didx[ 0 ] ] )==off0 );
+  FD_TEST( FD_ACCDB_DELTA_HOLD_SEQ( hold[ didx[ 0 ] ] )==shmem->incr_seq );
+  FD_TEST( fd_accdb_shmem_incr_peek( shmem, didx[ 0 ] )!=ULONG_MAX );   /* handed over (maybe moved already) */
   FD_TEST( fd_accdb_shmem_incr_held( shmem, off0/shmem->partition_sz ) );
   FD_TEST( shmem->delta.head==4UL );                                    /* 3 joined, for the next */
 
-  /* Compaction leaves 0's partition alone */
+  /* Compaction runs on during the incremental, 0's partition included:
+     it relocates 0's record by hold word */
   fd_accdb_shmem_metrics_t const * m = fd_accdb_shmetrics( accdb );
-  for( int q=0; q<256; q++ ) drain_background( accdb );
-  (void)m;
+  for( int q=0; q<512; q++ ) drain_background( accdb );
+  FD_TEST( m->compactions_completed==m->compactions_requested );   /* nothing held back */
+  ulong off = fd_accdb_shmem_incr_peek( shmem, didx[ 0 ] );
+  FD_TEST( off!=ULONG_MAX && off!=off0 );                    /* moved along */
+  FD_TEST( fd_accdb_shmem_incr_held( shmem, off/shmem->partition_sz ) );
 
-  /* The producer reads them back: 0 by offset, 1 and 2 from the index */
-  static uchar buf[ KEEP_REC_SZ ];
-  ulong lamports; int exec; uchar owner[ 32UL ]; ulong data_len;
-  ulong off = fd_accdb_shmem_incr_take( shmem, didx[ 0 ] );
-  FD_TEST( off==off0 );
-  FD_TEST( fd_accdb_read_snap_off( accdb, off, keys[ 0 ], &lamports, &exec, owner, buf, &data_len )==FD_ACCDB_READ_ONE_NOCACHE_DISK );
-  FD_TEST( lamports==20UL && data_len==KEEP_REC_SZ && buf[ 0 ]==0x20 && buf[ KEEP_REC_SZ-1UL ]==0x20 );
-  fd_accdb_shmem_incr_emitted( shmem, didx[ 0 ] );
-  snap_read_check( accdb, gen, keys[ 1 ], 21UL, 0x21 );
-  fd_accdb_shmem_incr_emitted( shmem, didx[ 1 ] );
-  FD_TEST( fd_accdb_shmem_incr_take( shmem, didx[ 2 ] )==ULONG_MAX );
-  snap_read_check( accdb, gen, keys[ 2 ], 22UL, 0x22 );
+  /* The producer reads them back: 0 by (relocated) offset, 2 from the index */
   ulong key[ 3 ];
   fd_accdb_snap_locate( accdb, gen, 3UL, keys[ 0 ], key );
   FD_TEST( key[ 0 ]==0UL && key[ 1 ]!=0UL && key[ 2 ]!=0UL ); /* 0 gone from the index */
+  FD_TEST( fd_accdb_read_one_incr( accdb, gen, didx[ 0 ], keys[ 0 ], &lamports, &exec, owner, buf, &data_len )==FD_ACCDB_READ_ONE_NOCACHE_DISK );
+  FD_TEST( lamports==20UL && data_len==KEEP_REC_SZ && buf[ 0 ]==0x20 && buf[ KEEP_REC_SZ-1UL ]==0x20 );
+  fd_accdb_shmem_incr_emitted( shmem, didx[ 0 ] );
+  fd_accdb_shmem_incr_emitted( shmem, didx[ 1 ] );
+  FD_TEST( fd_accdb_read_one_incr( accdb, gen, didx[ 2 ], keys[ 2 ], &lamports, &exec, owner, buf, &data_len )!=FD_ACCDB_READ_ONE_NOCACHE_MISS );
+  FD_TEST( lamports==22UL && buf[ 0 ]==0x22 );
   fd_accdb_shmem_incr_emitted( shmem, didx[ 2 ] );
 
   /* Emitted: superseding 2 now frees it outright */
@@ -3648,7 +3652,7 @@ test_snapshot_incr( void ) {
   for( int q=0; q<4; q++ ) drain_background( accdb );
   FD_TEST( fd_accdb_snapshot_sync_state( &shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_IDLE );
   FD_TEST( shmem->snap_gen==UINT_MAX && !shmem->snap_incr && !shmem->keep_cnt );
-  FD_TEST( !fd_accdb_shmem_incr_held( shmem, off0/shmem->partition_sz ) );
+  FD_TEST( !fd_accdb_shmem_incr_held( shmem, off/shmem->partition_sz ) );
   FD_TEST( !snap_find( shmem, keys[ 1 ], 21UL ) );                       /* kept one freed */
 
   /* The next incremental: old hold words are stale */
@@ -3656,6 +3660,7 @@ test_snapshot_incr( void ) {
   fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_START_INCR );
   drain_background( accdb );
   FD_TEST( shmem->incr_seq==seq0+1U && shmem->incr_ele_total==4UL );
+  FD_TEST( fd_accdb_shmem_incr_peek( shmem, didx[ 0 ] )==ULONG_MAX );
   FD_TEST( fd_accdb_shmem_incr_take( shmem, didx[ 0 ] )==ULONG_MAX );
   fd_accdb_shmem_incr_emitted( shmem, didx[ 0 ] );
   fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_DONE );
