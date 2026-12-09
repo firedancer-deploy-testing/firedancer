@@ -121,9 +121,11 @@ static ulong
 test_tiny_cache_footprint( void ) {
   ulong const data[ FD_ACCDB_CACHE_CLASS_CNT ] =
     { 128UL, 512UL, 2048UL, 8192UL, 32768UL, 131072UL, 1048576UL, 10485760UL };
+  ulong min_tbl[ FD_ACCDB_CACHE_CLASS_CNT ];
+  fd_accdb_cache_min_reserved_tbl( TEST_TINY_CACHE_MIN_RESERVED, min_tbl );
   ulong sum = 0UL;
-  for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) sum += data[ c ] + FD_ACCDB_CACHE_META_SZ;
-  return TEST_TINY_CACHE_MIN_RESERVED * sum;
+  for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) sum += min_tbl[ c ]*( data[ c ] + FD_ACCDB_CACHE_META_SZ );
+  return sum;
 }
 
 static fd_accdb_shmem_t *

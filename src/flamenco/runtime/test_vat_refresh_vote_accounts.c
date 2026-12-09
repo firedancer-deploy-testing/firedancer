@@ -355,8 +355,8 @@ test_env_create( test_env_t * env, fd_wksp_t * wksp ) {
   ulong const accdb_writes_per_slot = 256UL;
   ulong const accdb_partition_cnt  = 8UL;
   ulong const accdb_partition_sz   = 1UL<<26UL; /* 64 MiB */
-  ulong const accdb_cache_footprint   = 256UL<<20UL; /* 256 MiB, no evictions */
-  ulong const accdb_cache_min_reserved = 16UL;        /* fd_accdb_cache_min_reserved( 0 ) needs a >2 GiB cache */
+  ulong const accdb_cache_footprint   = 320UL<<20UL; /* 320 MiB, no evictions */
+  ulong const accdb_cache_min_reserved = 16UL;        /* fd_accdb_cache_default_min_reserved( 0 ) needs a >2 GiB cache */
   ulong const accdb_joiner_cnt     = 1UL;
 
   ulong accdb_shmem_sz = fd_accdb_shmem_footprint( accdb_max_accounts, accdb_max_live_slots,

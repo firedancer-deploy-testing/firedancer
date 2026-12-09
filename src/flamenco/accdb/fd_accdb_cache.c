@@ -83,14 +83,18 @@ fd_accdb_cache_class_cnt( ulong   cache_footprint,
   /* min_reserved is a runtime parameter; guard the Phase-1 cost
      multiplication against overflow before it wraps and makes the
      "budget too small" check below misbehave (a wrapped small value
-     would pass the check and yield bogus class counts). */
-  if( FD_UNLIKELY( min_reserved>ULONG_MAX/slot_sz_sum ) ) {
+     would pass the check and yield bogus class counts).  No class's
+     minimum reservation exceeds 2*min_reserved. */
+  if( FD_UNLIKELY( min_reserved>ULONG_MAX/(2UL*slot_sz_sum) ) ) {
     FD_LOG_WARNING(( "cache_min_reserved %lu too large (overflows minimum cost)", min_reserved ));
     for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) class_cnt[ c ] = 0UL;
     return 0;
   }
 
-  ulong minimum_cost = min_reserved * slot_sz_sum;
+  ulong class_min_reserved[ FD_ACCDB_CACHE_CLASS_CNT ];
+  fd_accdb_cache_min_reserved_tbl( min_reserved, class_min_reserved );
+  ulong minimum_cost = 0UL;
+  for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) minimum_cost += class_min_reserved[c] * fd_accdb_cache_slot_sz[c];
 
   if( FD_UNLIKELY( cache_footprint<minimum_cost ) ) {
     /* Budget too small to meet minimum requirement.  Return 0 to
@@ -101,23 +105,19 @@ fd_accdb_cache_class_cnt( ulong   cache_footprint,
     return 0;
   }
 
-  /* Phase 1: Reserve min_reserved of each class off the top.  This
-     guarantees the worst-case batch (96 accounts per transaction,
-     tripled to cover staging and programdata, multiplied by max
-     simultaneous transactions) can execute fully in memory.  Each
-     referenced account reserves one slot in its own class, one
-     staging slot, and one slot for its programdata account, which may
-     land in any class.  Worst case all referenced accounts, staging
-     slots and programdata accounts land in the same class. */
+  /* Phase 1: Reserve each class's minimum off the top, so one
+     worst-case acquire (up to a bundle of transactions) can always
+     execute fully in memory.  See fd_accdb_cache_min_reserved_tbl
+     for the derivation. */
 
   ulong remaining = cache_footprint;
   for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
-    class_cnt[c] = min_reserved;
-    remaining   -= min_reserved * fd_accdb_cache_slot_sz[c];
+    class_cnt[c] = class_min_reserved[c];
+    remaining   -= class_min_reserved[c] * fd_accdb_cache_slot_sz[c];
   }
 
   /* Phase 2: Reserve up to ws_target[c] slots per class as a floor.
-     Phase 1 already gave each class min_reserved slots; here we top up
+     Phase 1 already gave each class its minimum; here we top up
      to ws_target[c] (or as much as remaining budget allows).  This
      keeps tiny working sets (128K/1M/10M classes) from being
      over-allocated and frees budget for hotter classes (8K, 2K) in

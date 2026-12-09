@@ -650,6 +650,7 @@ struct fd_accdb_shmem_private {
      Used by fd_accdb_shmem_cache_alloc_reset (on new and on reset) to
      pick the untracked classes. */
   ulong cache_min_reserved;
+  ulong cache_min_reserved_tbl[ FD_ACCDB_CACHE_CLASS_CNT ]; /* fd_accdb_cache_min_reserved_tbl( cache_min_reserved ) */
 
   ulong partition_pool_off;
 
@@ -774,16 +775,16 @@ struct fd_accdb_shmem_private {
 
 /* fd_accdb_shmem_cache_alloc_reset makes every cache line FREE and
    empty, with no hints, holds or idle reservation credits.
-   cache_class_max, cache_region_off, cache_min_reserved and
+   cache_class_max, cache_region_off, cache_min_reserved_tbl and
    joiner_cnt_max must be set.  If a class has enough lines for every
-   joiner's worst case at once (cache_min_reserved per joiner), no
-   reservation can overflow, and the cache_class_used sentinel
-   ULONG_MAX tells acquire to skip the counter. */
+   joiner's worst case at once (the class's minimum reservation per
+   joiner), no reservation can overflow, and the cache_class_used
+   sentinel ULONG_MAX tells acquire to skip the counter. */
 
 static inline void
 fd_accdb_shmem_cache_alloc_reset( fd_accdb_shmem_t * shmem ) {
-  ulong worst = shmem->cache_min_reserved*shmem->joiner_cnt_max;
   for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
+    ulong worst = shmem->cache_min_reserved_tbl[ c ]*shmem->joiner_cnt_max;
     shmem->clock_hand      [ c ].val = 0UL;
     shmem->cache_class_init[ c ].val = 0UL;
     shmem->cache_class_used[ c ].val = fd_ulong_if( shmem->cache_class_max[ c ]>=worst, ULONG_MAX, 0UL );

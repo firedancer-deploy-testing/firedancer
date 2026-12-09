@@ -3,6 +3,7 @@
 
 #include "../../util/fd_util_base.h"
 #include "../../ballet/txn/fd_txn.h"
+#include "../../util/bits/fd_bits.h"
 
 /* fd_accdb_cache.h provides a static algorithm for determining, given a
    fixed size cache_footprint specified by an operator, how to allocate
@@ -53,55 +54,25 @@
 #define FD_ACCDB_MAX_ACQUIRE_CNT      (FD_ACCDB_MAX_TXN_PER_ACQUIRE*FD_ACCDB_MAX_TX_ACCOUNT_LOCKS)
 
 /* min_reserved is the minimum number of slots reserved per class so a
-   worst-case batch of transactions can always execute fully in-memory.
+   worst-case acquire always fits (otherwise the acquiring tile would
+   spin in res_take forever).  Per pubkey, fd_accdb_acquire_a may
+   reserve in any one class a read line (the account's own class) and
+   a programdata placeholder (every class, refunded by acquire_b), and
+   in the staging class only a staging line for each writable account.
+   So a class needs 2 lines per acquirable account: that is
+   min_reserved, for a transaction or for a bundle of
+   FD_ACCDB_MAX_TXN_PER_ACQUIRE transactions acquired at once.  The
+   staging class needs a third, see fd_accdb_cache_min_reserved_tbl. */
 
-   The floor is driven by the per-class peak that fd_accdb_acquire_a can
-   atomically increment for the simultaneously live transactions (a
-   bundle of up to 5).  Per pubkey, per class, the acquire reservation
-   can add up to:
-     +1 for the existing account's own size class (cache read line)
-     +1 for the writable staging buffer (added to EVERY class)
-     +1 for the unknown-programdata placeholder (added to EVERY class,
-        unconditionally per pubkey under MAYBE_PROGRAMDATA, regardless
-        of writable/existence, refunded later by acquire_b)
-   = 3 slots in the worst-case-matching class for a writable account
-   that already exists there.
+#define FD_ACCDB_CACHE_MIN_RESERVED_TXN    (2UL*FD_ACCDB_MAX_TX_ACCOUNT_LOCKS)
+#define FD_ACCDB_CACHE_MIN_RESERVED_BUNDLE (2UL*FD_ACCDB_MAX_ACQUIRE_CNT)
 
-   So worst case (all 96 writable + existing in the same class) gives
-   96 * (1+1+1) = 288 slots per class per transaction.
-
-   A read-only pubkey contributes at most (1)+(3) = 2 in any class (no
-   writable +1 every class).  Unfortunately
-   - The bundle path acquires every deduped pubkey writable.
-   - We do NOT subtract for a read-only program.  A transaction is free
-     to declare a program as writable.  The writability is demoted
-     unless BPFUpgradeableLoader is present.  That said,
-     BPFUpgradeableLoader is one of the ones that gets demoted.  So if
-     demotion logic happens before acquire (which it is for the
-     non-bundle path), we'd have at least one read-only account.
-     Nonetheless, a transaction with zero instructions is valid, so
-     there need not be an invoked program at all.
-   - We do NOT subtract for the fee payer cannot-be-programdata
-     constraint: the fee payer is still writable and still receives the
-     placeholder reservation at (3) — only an acquire_a code change
-     could exploit that.  Likewise, the read-only program likely lives
-     in a BPF size class (class 3+), but we do not assume which class:
-     we just deduct the writable (2) contribution that any read-only
-     pubkey can never provide.)
-
-   To summarize:
-
-   Bundles disabled: 3 *  96 =  288 slots/class (worst case single transaction)
-   Bundles enabled:  5 * 288 = 1440 slots/class (worst case 5-transaction bundle)
-
-   The above works out to ~3.14 GiB minimum cache budget for bundles
-   disabled, and ~15.70 GiB minimum cache budget for bundles enabled. */
-
-#define FD_ACCDB_CACHE_MIN_RESERVED_TXN (3UL*FD_ACCDB_MAX_TX_ACCOUNT_LOCKS)
-#define FD_ACCDB_CACHE_MIN_RESERVED_BUNDLE (3UL*FD_ACCDB_MAX_ACQUIRE_CNT)
+/* Every writable account's working copy is a line of the largest
+   class, since a write may grow it to FD_RUNTIME_ACC_SZ_MAX. */
+#define FD_ACCDB_CACHE_STAGING_CLASS   (FD_ACCDB_CACHE_CLASS_CNT-1UL)
 
 FD_FN_CONST static inline ulong
-fd_accdb_cache_min_reserved( int bundle_enabled ) {
+fd_accdb_cache_default_min_reserved( int bundle_enabled ) {
   return bundle_enabled ? FD_ACCDB_CACHE_MIN_RESERVED_BUNDLE : FD_ACCDB_CACHE_MIN_RESERVED_TXN;
 }
 
@@ -115,6 +86,21 @@ static const ulong fd_accdb_cache_slot_sz[ FD_ACCDB_CACHE_CLASS_CNT ] = {
   1048576UL+FD_ACCDB_CACHE_META_SZ,  /* class 6: 128K-1 MiB  */
   10485760UL+FD_ACCDB_CACHE_META_SZ, /* class 7: 1M-10 MiB   */
 };
+
+/* fd_accdb_cache_min_reserved_tbl fills tbl[c] with the fewest lines
+   class c needs so one worst-case acquire of min_reserved/2 accounts
+   always fits: min_reserved, plus one staging line per account in the
+   staging class.  Bundles disabled: 192 for classes 0..6 and 288 for
+   class 7 (~3.03 GiB); enabled: 960 and 1440 (~15.16 GiB). */
+
+static inline void
+fd_accdb_cache_min_reserved_tbl( ulong min_reserved,
+                                 ulong tbl[ FD_ACCDB_CACHE_CLASS_CNT ] ) {
+  ulong acct_max = (min_reserved+1UL)/2UL;
+  for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
+    tbl[ c ] = min_reserved + fd_ulong_if( c==FD_ACCDB_CACHE_STAGING_CLASS, acct_max, 0UL );
+  }
+}
 
 /* fd_accdb_cache_class_cnt computes the number of slots to allocate for
    each of the 8 size classes, given a total cache memory budget.

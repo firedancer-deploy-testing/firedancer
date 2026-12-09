@@ -298,7 +298,7 @@ setup_topo_accdb( fd_topo_t *  topo,
   ulong seed;
   FD_TEST( fd_rng_secure( &seed, sizeof( ulong ) ) );
 
-  ulong cache_min_reserved = fd_accdb_cache_min_reserved( bundle_enabled );
+  ulong cache_min_reserved = fd_accdb_cache_default_min_reserved( bundle_enabled );
 
   /* partition_cnt is a cap: the file cannot outgrow FD_ACCDB_FILE_SZ_MAX */
   FD_CHECK_ERR( partition_sz, "invalid [development.accdb.partition_size_gib]: must be non-zero" );
