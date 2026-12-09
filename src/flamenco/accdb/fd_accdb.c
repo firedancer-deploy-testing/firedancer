@@ -589,21 +589,24 @@ delta_chain( fd_accdb_shmem_t const * accdb,
   return hash & accdb->delta.chain_mask;
 }
 
-static int
-delta_insert( fd_accdb_t * accdb,
-              uchar const  pubkey[ 32 ] ) {
-  /* FIXME consider batch inserting */
-  fd_accdb_shmem_t * shmem = accdb->shmem;
-  if( FD_UNLIKELY( shmem->delta.head >= shmem->delta.ele_max ) ) return 0;
+/* delta_insert adds pubkey (on delta chain c) to the delta set if it
+   is not in it yet.  Returns its entry, or UINT_MAX if the set is full
+   (the next incremental fails then, delta_is_valid). */
 
-  uint *             chains = accdb->delta.chains;
-  uint *             chain  = &chains[ delta_chain( shmem, pubkey ) ];
+static uint
+delta_insert( fd_accdb_t *  accdb,
+              uchar const   pubkey[ 32 ],
+              uint          c ) {
+  fd_accdb_shmem_t * shmem  = accdb->shmem;
+  if( FD_UNLIKELY( !shmem->delta.ele_max ) ) return UINT_MAX; /* no incrementals */
+  uint *             chain  = &accdb->delta.chains[ c ];
   fd_accdb_delta_t * pool   = accdb->delta.pool;
 
   uint head = *chain;
   for( uint cur=head; cur!=UINT_MAX; cur=pool[ cur ].next ) {
-    if( FD_UNLIKELY( !memcmp( pool[ cur ].pubkey, pubkey, 32UL ) ) ) return 1;
+    if( FD_LIKELY( !memcmp( pool[ cur ].pubkey, pubkey, 32UL ) ) ) return cur;
   }
+  if( FD_UNLIKELY( shmem->delta.head >= shmem->delta.ele_max ) ) return UINT_MAX;
 
   ulong idx = shmem->delta.head++;
   fd_accdb_delta_t * delta = &pool[ idx ];
@@ -613,7 +616,28 @@ delta_insert( fd_accdb_t * accdb,
      during snapshots): the entry before the head that publishes it */
   FD_COMPILER_MFENCE();
   FD_VOLATILE( *chain ) = (uint)idx;
-  return 1;
+  return (uint)idx;
+}
+
+/* delta_prefetch prefetches the delta set lookups of the cnt (at most
+   CHAIN_PREWALK_W) accs in acc_idx, two levels deep, and fills their
+   delta chains in c[]. */
+
+static void
+delta_prefetch( fd_accdb_t * accdb,
+                uint const * acc_idx,
+                ulong        cnt,
+                uint *       c ) {
+  fd_accdb_shmem_t const * shmem = accdb->shmem;
+  if( FD_UNLIKELY( !shmem->delta.ele_max ) ) return; /* no incrementals: delta_insert does not look */
+  for( ulong i=0UL; i<cnt; i++ ) {
+    c[ i ] = delta_chain( shmem, accdb->acc_pool[ acc_idx[ i ] ].key.pubkey );
+    __builtin_prefetch( &accdb->delta.chains[ c[ i ] ], 0, 3 );
+  }
+  for( ulong i=0UL; i<cnt; i++ ) {
+    uint head = accdb->delta.chains[ c[ i ] ];
+    if( FD_LIKELY( head!=UINT_MAX ) ) __builtin_prefetch( &accdb->delta.pool[ head ], 0, 3 );
+  }
 }
 
 int
@@ -631,7 +655,7 @@ fd_accdb_snapshot_recover_delta( fd_accdb_t *       accdb,
     uint const * accs = fd_accdb_chunk_accs( chunk, &cnt );
     for( ulong i=0UL; i<cnt; i++ ) {
       fd_accdb_accmeta_t const * acc = &accdb->acc_pool[ accs[ i ] ];
-      if( FD_UNLIKELY( !delta_insert( accdb, acc->key.pubkey ) ) ) return -1;
+      if( FD_UNLIKELY( delta_insert( accdb, acc->key.pubkey, delta_chain( accdb->shmem, acc->key.pubkey ) )==UINT_MAX ) ) return -1;
     }
     chunk_idx = chunk->next;
   }
@@ -1741,7 +1765,22 @@ acc_unlink( fd_accdb_t * accdb,
 
    A rooted tombstone is normally unlinked as it is rooted.  With a kept
    version behind it, that would make the kept version visible again,
-   so the tombstone stays until DONE frees both (keeps_sweep). */
+   so the tombstone stays until DONE frees both (keeps_sweep).
+
+   An incremental of root generation snap_gen holds, for each of the
+   first incr_ele_total delta entries, the version of its account with
+   key.generation<=snap_gen.  The producer reads them by pubkey, so
+   there is no scan to merge offsets into; instead each entry has a hold
+   word (fd_accdb_delta_t), and rooting superseding the version hands
+   it over there (incr_hold): the record's file offset goes into the
+   hold word, compaction leaves the record's partition alone until DONE
+   (incr_held, background_compact), and the version is freed.  The
+   producer claims the entry (fd_accdb_shmem_incr_take) right before it
+   reads it, by offset if it was handed over, else from the index, where
+   rooting keeps it (a claimed entry is not handed over) until the
+   producer is done (fd_accdb_shmem_incr_emitted).  A version only in a
+   cache line, or in a partition compaction already started, is kept
+   too.  DONE frees what was kept, as for a full snapshot. */
 
 static inline uint
 chain_idx( fd_accdb_t *  accdb,
@@ -1870,17 +1909,80 @@ snap_spill( fd_accdb_t *               accdb,
   return 1;
 }
 
+/* incr_hold hands version m, the one delta entry delta_idx holds for
+   the running incremental, over by its hold word ("Snapshot spill").
+   Returns 1 if m may be freed (handed over, or the producer is done
+   with it), 0 if it must be kept instead.  Rooting and compaction run
+   on the same thread (fd_accdb_background). */
+
+static int
+incr_hold( fd_accdb_t *               accdb,
+           fd_accdb_accmeta_t const * m,
+           uint                       delta_idx ) {
+  fd_accdb_shmem_t * shmem = accdb->shmem;
+  ulong *            hold  = fd_accdb_shmem_delta_hold( shmem )+delta_idx;
+  uint               seq   = shmem->incr_seq;
+  ulong              h     = FD_VOLATILE_CONST( *hold );
+  if( FD_ACCDB_DELTA_HOLD_SEQ( h )==seq ) {
+    ulong state = FD_ACCDB_DELTA_HOLD_OFF( h );
+    FD_CHECK_CRIT( state==FD_ACCDB_DELTA_TAKEN || state==FD_ACCDB_DELTA_EMITTED, "incremental version handed over twice" );
+    return state==FD_ACCDB_DELTA_EMITTED;       /* else being read from the index */
+  }
+
+  ulong off = fd_accdb_acc_offset( m );
+  if( FD_UNLIKELY( !FD_ACCDB_OFF_CLEAN( off ) ) ) return 0;  /* only in a line */
+  ulong p = off/shmem->partition_sz;
+  fd_accdb_partition_t const * part = partition_pool_ele( accdb->partition_pool, p );
+  if( FD_UNLIKELY( part->compacting_now ) ) return 0;      /* compaction may be past it */
+
+  if( FD_UNLIKELY( !fd_accdb_shmem_incr_held( shmem, p ) ) ) FD_ATOMIC_FETCH_AND_OR( &shmem->incr_held[ p>>6 ], 1UL<<(p&63UL) );
+  if( FD_UNLIKELY( FD_ATOMIC_CAS( hold, h, FD_ACCDB_DELTA_HOLD( seq, off ) )!=h ) ) return 0; /* claimed meanwhile */
+  shmem->incr_hold_cnt++;
+  return 1;
+}
+
+/* snap_prefetch prefetches, for the cnt accs in acc_idx about to be
+   rooted, the snapshot state of the version each usually supersedes
+   (the next on its chain, prefetched by chain_prewalk): its partition's
+   spill state, or for an incremental its partition. */
+
+static void
+snap_prefetch( fd_accdb_t * accdb,
+               uint const * acc_idx,
+               ulong        cnt ) {
+  fd_accdb_shmem_t const * shmem = accdb->shmem;
+  for( ulong i=0UL; i<cnt; i++ ) {
+    uint next = accdb->acc_pool[ acc_idx[ i ] ].map.next;
+    if( FD_UNLIKELY( next==UINT_MAX ) ) continue;
+    ulong off = fd_accdb_acc_offset( &accdb->acc_pool[ next ] );
+    if( FD_UNLIKELY( !FD_ACCDB_OFF_CLEAN( off ) || off==FD_ACCDB_OFF_DEAD ) ) continue;
+    ulong p = off/shmem->partition_sz;
+    if( shmem->snap_incr ) __builtin_prefetch( partition_pool_ele( accdb->partition_pool, p ), 0, 3 );
+    else                   __builtin_prefetch( &shmem->spill_state[ p ], 0, 3 );
+  }
+}
+
 /* keep_or_free retires version acc_idx (on chain map_idx), which
-   rooting just superseded.  Returns 1 if it was kept for the snapshot,
-   0 if freed. */
+   rooting just superseded; delta_idx is the delta entry of its account
+   (UINT_MAX if none).  Returns 1 if it was kept for the snapshot, 0 if
+   freed. */
 
 static int
 keep_or_free( fd_accdb_t * accdb,
               uint         map_idx,
-              uint         acc_idx ) {
+              uint         acc_idx,
+              uint         delta_idx ) {
   fd_accdb_shmem_t *   shmem = accdb->shmem;
   fd_accdb_accmeta_t * m     = &accdb->acc_pool[ acc_idx ];
-  if( FD_LIKELY( !snap_needs( shmem, m ) || snap_spill( accdb, m ) ) ) {
+  int                  freed;
+  if( FD_LIKELY( !shmem->snap_incr ) ) {
+    freed = !snap_needs( shmem, m ) || snap_spill( accdb, m );
+  } else {
+    freed = !snap_kept( shmem, m ) ||                       /* not the version it holds */
+            (ulong)delta_idx>=shmem->incr_ele_total ||      /* account not in it */
+            incr_hold( accdb, m, delta_idx );
+  }
+  if( FD_LIKELY( freed ) ) {
     acc_free( accdb, map_idx, acc_idx );
     return 0;
   }
@@ -1953,12 +2055,26 @@ keeps_full( fd_accdb_t * accdb ) {
    request passes). */
 
 static void
-snap_begin( fd_accdb_t * accdb ) {
+snap_begin( fd_accdb_t * accdb,
+            int          incr ) {
   fd_accdb_shmem_t * shmem = accdb->shmem;
   FD_TEST( shmem->snap_gen==UINT_MAX );
   fd_accdb_shmem_snap_reset( shmem );
-  /* Every rooted version holds the old value: unvisited now */
-  FD_VOLATILE( shmem->snap_visit ) = !shmem->snap_visit;
+  if( FD_LIKELY( !incr ) ) {
+    /* Every rooted version holds the old value: unvisited now */
+    FD_VOLATILE( shmem->snap_visit ) = !shmem->snap_visit;
+  } else {
+    /* A new hold sequence makes every hold word stale.  On wrap, words
+       of an incremental 65535 ago could look current: clear them. */
+    uint seq = shmem->incr_seq+1U;
+    if( FD_UNLIKELY( seq>FD_ACCDB_DELTA_SEQ_MAX ) ) {
+      memset( fd_accdb_shmem_delta_hold( shmem ), 0, shmem->delta.ele_max*sizeof(ulong) );
+      seq = 1U;
+    }
+    shmem->snap_incr      = 1U;
+    shmem->incr_ele_total = shmem->delta.head;
+    FD_VOLATILE( shmem->incr_seq ) = seq;
+  }
   FD_COMPILER_MFENCE();
   FD_VOLATILE( shmem->snap_gen ) = accdb->fork_pool[ shmem->root_fork_id.val ].shmem->generation;
   FD_COMPILER_MFENCE();
@@ -1969,10 +2085,15 @@ snap_begin( fd_accdb_t * accdb ) {
 static void
 snap_end( fd_accdb_t * accdb ) {
   fd_accdb_shmem_t * shmem = accdb->shmem;
-  FD_LOG_INFO(( "snapshot spill: %lu superseded versions spilled (%lu spill blocks), %lu kept in the index",
-                shmem->spill_cnt, shmem->spill_blk_cnt, shmem->keep_cnt ));
+  if( shmem->snap_incr ) FD_LOG_INFO(( "snapshot spill: %lu superseded incremental versions handed over, %lu kept in the index",
+                                       shmem->incr_hold_cnt, shmem->keep_cnt ));
+  else                  FD_LOG_INFO(( "snapshot spill: %lu superseded versions spilled (%lu spill blocks), %lu kept in the index",
+                                       shmem->spill_cnt, shmem->spill_blk_cnt, shmem->keep_cnt ));
   keeps_sweep( accdb );
   FD_VOLATILE( shmem->snap_gen ) = UINT_MAX;
+  FD_COMPILER_MFENCE();
+  shmem->snap_incr = 0U;
+  memset( shmem->incr_held, 0, sizeof(shmem->incr_held) ); /* compaction resumes */
 }
 
 /* fork_slot_defer chains a retired fork pool slot onto the deferred
@@ -2146,15 +2267,18 @@ root_level( fd_accdb_t *       accdb,
     uint const * accs = fd_accdb_chunk_accs( chunk, &chunk_cnt );
     for( ulong off=0UL; off<chunk_cnt; off+=CHAIN_PREWALK_W ) {
       ulong cnt = fd_ulong_min( CHAIN_PREWALK_W, chunk_cnt-off );
-      uint  map_idxs[ CHAIN_PREWALK_W ];
+      uint  map_idxs  [ CHAIN_PREWALK_W ];
+      uint  delta_cidx[ CHAIN_PREWALK_W ];
       chain_prewalk( accdb, accs+off, cnt, 0, map_idxs );
+      delta_prefetch( accdb, accs+off, cnt, delta_cidx );
+      if( FD_UNLIKELY( accdb->shmem->snap_gen!=UINT_MAX ) ) snap_prefetch( accdb, accs+off, cnt );
       for( ulong w=0UL; w<cnt; w++ ) {
         uint                 new_acc_idx = accs[ off+w ];
         fd_accdb_accmeta_t * new_acc     = &accdb->acc_pool[ new_acc_idx ];
         uint acc_map_idx = map_idxs[ w ];
         fd_accdb_snap_visit( new_acc, accdb->shmem->snap_visit ); /* enters the next snapshot unvisited */
 
-        delta_insert( accdb, new_acc->key.pubkey );
+        uint delta_idx = delta_insert( accdb, new_acc->key.pubkey, delta_cidx[ w ] );
 
         /* Unlink every older version this fork could see: they are all
            behind new_acc (everything ahead of it was prepended by a
@@ -2181,7 +2305,7 @@ root_level( fd_accdb_t *       accdb,
           if( FD_LIKELY( (cur_acc->key.generation<=parent_fork->shmem->generation || descends_set_test( fork->descends, fd_accdb_acc_fork_id(cur_acc) ) ) && !memcmp( new_acc->key.pubkey, cur_acc->key.pubkey, 32UL ) ) ) {
             fd_racesan_hook( "accdb_advance:pre_unlink" );
             if( FD_UNLIKELY( behind && snap_kept( accdb->shmem, cur_acc ) ) ) kept = 1; /* an earlier level kept it */
-            else                                                               kept |= keep_or_free( accdb, acc_map_idx, acc );
+            else                                                               kept |= keep_or_free( accdb, acc_map_idx, acc, behind ? UINT_MAX : delta_idx );
             behind |= cur_acc->key.generation<=parent_fork->shmem->generation;
           }
           acc = next;
@@ -2474,14 +2598,28 @@ background_compact( fd_accdb_t * accdb,
     return;
   }
 
-  /* The snapshot producer's disk scan finds records by exact offset
-     (by index entry, or spilled): hold partitions it has not scanned
-     ("Snapshot spill"). */
-  if( FD_UNLIKELY( FD_VOLATILE_CONST( accdb->shmem->snap_gen )!=UINT_MAX &&
-                   !fd_accdb_shmem_snap_is_scanned( accdb->shmem, partition_pool_idx( accdb->partition_pool, compact ) ) ) ) {
-    FD_COMPILER_MFENCE();
-    FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
-    return;
+  /* The snapshot producer finds records by exact offset ("Snapshot
+     spill").  A full snapshot's disk scan: hold the partitions it has
+     not scanned.  An incremental: move the partitions with records
+     handed over to it to the back (one not started yet: rooting does
+     not hand over records of a partition being compacted). */
+  if( FD_UNLIKELY( FD_VOLATILE_CONST( accdb->shmem->snap_gen )!=UINT_MAX ) ) {
+    ulong p = partition_pool_idx( accdb->partition_pool, compact );
+    if( FD_LIKELY( !accdb->shmem->snap_incr ) ) {
+      if( FD_UNLIKELY( !fd_accdb_shmem_snap_is_scanned( accdb->shmem, p ) ) ) {
+        FD_COMPILER_MFENCE();
+        FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
+        return;
+      }
+    } else if( FD_UNLIKELY( !compact->compacting_now && fd_accdb_shmem_incr_held( accdb->shmem, p ) ) ) {
+      fd_spinlock_acquire( &accdb->shmem->partition_lock );
+      compaction_dlist_ele_pop_head ( accdb->compaction_dlist[ src_layer ], accdb->partition_pool );
+      compaction_dlist_ele_push_tail( accdb->compaction_dlist[ src_layer ], compact, accdb->partition_pool );
+      fd_spinlock_release( &accdb->shmem->partition_lock );
+      FD_COMPILER_MFENCE();
+      FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
+      return;
+    }
   }
 
   *charge_busy = 1;
@@ -3423,6 +3561,77 @@ fd_accdb_read_one_snap( fd_accdb_t *  accdb,
 }
 
 int
+fd_accdb_read_snap_off( fd_accdb_t *  accdb,
+                        ulong         off,
+                        uchar const * pubkey,
+                        ulong *       out_lamports,
+                        int *         out_executable,
+                        uchar *       out_owner,
+                        uchar *       out_data,
+                        ulong *       out_data_len ) {
+  fd_accdb_disk_meta_t meta[1];
+  read_full( accdb, off, meta, sizeof(fd_accdb_disk_meta_t) );
+  FD_CHECK_CRIT( !memcmp( meta->pubkey, pubkey, 32UL ), "handed over record is not the account's" );
+  ulong data_len = (ulong)FD_ACCDB_DISK_DATA_LEN( meta->size );
+  FD_CHECK_CRIT( data_len<=FD_RUNTIME_ACC_SZ_MAX, "handed over record is corrupt" );
+  if( data_len ) read_full( accdb, off+sizeof(fd_accdb_disk_meta_t), out_data, data_len );
+  fd_memcpy( out_owner, meta->owner, 32UL );
+  *out_lamports   = meta->lamports;
+  *out_executable = !!( meta->size & FD_ACCDB_DISK_SIZE_EXEC_BIT );
+  *out_data_len   = data_len;
+  return FD_ACCDB_READ_ONE_NOCACHE_DISK;
+}
+
+void
+fd_accdb_snap_locate( fd_accdb_t *  accdb,
+                      uint          snap_gen,
+                      ulong         cnt,
+                      uchar const * pubkey,
+                      ulong *       out_key ) {
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( *accdb->my_epoch_slot ) = FD_VOLATILE_CONST( accdb->shmem->epoch );
+  FD_HW_MFENCE();
+
+  /* Lock-step chain walks, CHAIN_PREWALK_W at a time: each step loads
+     the next element of every walk not done yet, so the misses of a
+     step overlap. */
+  for( ulong i0=0UL; i0<cnt; i0+=CHAIN_PREWALK_W ) {
+    ulong w = fd_ulong_min( CHAIN_PREWALK_W, cnt-i0 );
+    uint  head[ CHAIN_PREWALK_W ];
+    uint  cur [ CHAIN_PREWALK_W ];
+    for( ulong i=0UL; i<w; i++ ) {
+      head[ i ] = chain_idx( accdb, pubkey+32UL*(i0+i) );
+      __builtin_prefetch( &accdb->acc_map[ head[ i ] ], 0, 3 );
+    }
+    for( ulong i=0UL; i<w; i++ ) {
+      cur[ i ] = FD_VOLATILE_CONST( accdb->acc_map[ head[ i ] ] );
+      if( FD_LIKELY( cur[ i ]!=UINT_MAX ) ) __builtin_prefetch( &accdb->acc_pool[ cur[ i ] ], 0, 3 );
+      out_key[ i0+i ] = 0UL;
+    }
+    for( ulong live=w; live; ) {
+      live = 0UL;
+      for( ulong i=0UL; i<w; i++ ) {
+        if( cur[ i ]==UINT_MAX ) continue;
+        fd_accdb_accmeta_t const * m = &accdb->acc_pool[ cur[ i ] ];
+        uint next = FD_VOLATILE_CONST( m->map.next );
+        if( m->key.generation<=snap_gen && !memcmp( m->key.pubkey, pubkey+32UL*(i0+i), 32UL ) ) {
+          ulong off = fd_accdb_acc_offset( m );
+          out_key[ i0+i ] = FD_ACCDB_OFF_CLEAN( off ) && off!=FD_ACCDB_OFF_DEAD ? off : 0UL;
+          cur[ i ] = UINT_MAX;
+          continue;
+        }
+        if( FD_UNLIKELY( fd_accdb_acc_unlinked( m ) ) ) { cur[ i ] = UINT_MAX; continue; } /* only a hint */
+        cur[ i ] = next;
+        if( FD_LIKELY( next!=UINT_MAX ) ) { __builtin_prefetch( &accdb->acc_pool[ next ], 0, 3 ); live++; }
+      }
+    }
+  }
+
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
+}
+
+int
 fd_accdb_read_one_meta( fd_accdb_t *       accdb,
                         fd_accdb_fork_id_t fork_id,
                         uchar const *      pubkey,
@@ -3984,7 +4193,7 @@ fd_accdb_background( fd_accdb_t * accdb,
       FD_CHECK_CRIT( !FD_VOLATILE_CONST( shmem->snapshot_loading ),
                      "snapshot production requested during snapshot load" );
       delta_reset( accdb );
-      snap_begin( accdb );
+      snap_begin( accdb, 0 );
       fd_accdb_snapshot_sync_advance( snap_sync_p, FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
       *charge_busy = 1;
       return;
@@ -3992,7 +4201,7 @@ fd_accdb_background( fd_accdb_t * accdb,
       FD_CHECK_CRIT( !FD_VOLATILE_CONST( shmem->snapshot_loading ),
                      "snapshot production requested during snapshot load" );
       if( delta_is_valid( accdb->shmem ) ) {
-        /* Incrementals are small: replay holds the root until DONE */
+        snap_begin( accdb, 1 );
         fd_accdb_snapshot_sync_advance( snap_sync_p, FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
       } else {
         /* cannot produce incrementals because delta ran out of space,

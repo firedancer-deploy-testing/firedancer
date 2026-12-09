@@ -119,6 +119,7 @@ fd_accdb_shmem_footprint( ulong max_accounts,
   }
   l = FD_LAYOUT_APPEND( l, alignof(uint),            delta_chain_cnt*sizeof(uint)                            );
   l = FD_LAYOUT_APPEND( l, alignof(fd_accdb_delta_t),max_incremental_accounts*sizeof(fd_accdb_delta_t)       );
+  l = FD_LAYOUT_APPEND( l, alignof(ulong),           max_incremental_accounts*sizeof(ulong)                  );
   l = FD_LAYOUT_APPEND( l, alignof(fd_accdb_spill_blk_t), partition_cnt*sizeof(fd_accdb_spill_blk_t)          );
   return FD_LAYOUT_FINI( l, FD_ACCDB_SHMEM_ALIGN );
 }
@@ -298,6 +299,7 @@ fd_accdb_shmem_new( void * shmem,
   }
   void * _delta_map  = FD_SCRATCH_ALLOC_APPEND( l, alignof(uint),             delta_chain_cnt*sizeof(uint)                      );
   void * _delta_pool = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_accdb_delta_t), max_incremental_accounts*sizeof(fd_accdb_delta_t) );
+  void * _delta_hold = FD_SCRATCH_ALLOC_APPEND( l, alignof(ulong),            max_incremental_accounts*sizeof(ulong)            );
   void * _spill_buf  = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_accdb_spill_blk_t), partition_cnt*sizeof(fd_accdb_spill_blk_t)    );
 
   fd_memset( _acc_map, 0xFF, chain_cnt*sizeof(uint) );
@@ -341,6 +343,7 @@ fd_accdb_shmem_new( void * shmem,
   FD_TEST( deferred_free );
 
   fd_memset( _delta_map, 0xFF, delta_chain_cnt*sizeof(uint) );
+  fd_memset( _delta_hold, 0,    max_incremental_accounts*sizeof(ulong) ); /* seq 0: never current */
 
   accdb->seed = seed;
   accdb->root_fork_id = (fd_accdb_fork_id_t){ .val = USHORT_MAX };
@@ -404,6 +407,7 @@ fd_accdb_shmem_new( void * shmem,
   accdb->spill_buf_off  = (ulong)_spill_buf - (ulong)shmem;
   accdb->spill_blk_fal  = 0UL;
   accdb->snap_visit     = 0U;
+  accdb->incr_seq       = 0U;
   fd_accdb_shmem_snap_reset( accdb );
   accdb->joiner_cnt     = 0UL;
   for( ulong i=0UL; i<FD_ACCDB_MAX_JOINERS; i++ ) accdb->joiner_epochs[ i ].val = ULONG_MAX;
@@ -417,6 +421,7 @@ fd_accdb_shmem_new( void * shmem,
   accdb->delta.chain_cnt  = (uint)delta_chain_cnt;
   accdb->delta.chain_mask = (uint)delta_chain_cnt - 1U;
   accdb->delta.ele_off    = (ulong)_delta_pool - (ulong)shmem;
+  accdb->delta.hold_off   = (ulong)_delta_hold - (ulong)shmem;
   accdb->delta.ele_max    = max_incremental_accounts;
   accdb->delta.head       = 0UL;
 

@@ -289,6 +289,27 @@ typedef struct fd_accdb_delta fd_accdb_delta_t;
 FD_STATIC_ASSERT( sizeof(fd_accdb_delta_t)==36UL, delta_ele_sz );
 FD_STATIC_ASSERT( __builtin_offsetof(fd_accdb_delta_t, next)==32UL, delta_ele_next_off );
 
+/* Each delta entry has a hold word (shmem delta.hold_off, one ulong per
+   entry), which hands the running incremental the version of the
+   entry's account it holds once rooting supersedes it (fd_accdb.c
+   "Snapshot spill"): FD_ACCDB_DELTA_HOLD( seq, off ).  Only the
+   running incremental's seq (shmem incr_seq) means anything:
+
+     off a record   rooting freed the version; its record is at file
+                    offset off (compaction holds its partition)
+     TAKEN          the producer took the entry: it reads the version
+                    from the index, which rooting keeps until EMITTED
+     EMITTED        the producer is done with the entry
+
+   Any other seq: none of these yet.  Changed by CAS/XCHG/store. */
+
+#define FD_ACCDB_DELTA_HOLD( seq, off ) ( ( (ulong)(seq)<<48 ) | (ulong)(off) )
+#define FD_ACCDB_DELTA_HOLD_SEQ( h )    ( (uint)( (ulong)(h)>>48 ) )
+#define FD_ACCDB_DELTA_HOLD_OFF( h )    ( (ulong)(h) & ( (1UL<<48)-1UL ) )
+#define FD_ACCDB_DELTA_TAKEN            ( (1UL<<48)-1UL ) /* FD_ACCDB_OFF_DEAD */
+#define FD_ACCDB_DELTA_EMITTED          ( (1UL<<48)-2UL ) /* dirty: no record */
+#define FD_ACCDB_DELTA_SEQ_MAX          (0xFFFFU)
+
 /* Snapshot sync API */
 
 /* fd_accdb_shmem_private_t::snapshot_sync values

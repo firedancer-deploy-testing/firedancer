@@ -108,10 +108,11 @@ struct fd_backup_disk_batch_msg {
 typedef struct fd_backup_disk_batch_msg fd_backup_disk_batch_msg_t;
 
 /* fd_backup_delta_msg_t is a batch of incremental snapshot accounts by
-   address. */
+   address, with their accdb delta entries (fd_accdb_shmem_incr_take). */
 
 struct fd_backup_delta_msg {
   uint        cnt;
+  uint        idx   [ FD_BACKUP_CACHE_PARA ];
   fd_pubkey_t pubkey[ FD_BACKUP_CACHE_PARA ];
 };
 

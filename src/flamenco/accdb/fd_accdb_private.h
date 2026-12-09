@@ -711,7 +711,18 @@ struct fd_accdb_shmem_private {
      spill_blk_fal  spill file blocks allocated (never shrinks).
      spill_cnt      offsets spilled this snapshot (stats).
      keep_cnt       versions kept in the index for the snapshot instead
-                    (fd_accdb.c snap_spill says when). */
+                    (fd_accdb.c snap_spill says when).
+
+     An incremental (snap_incr set) uses snap_gen and keep_cnt, and
+     instead of the rest:
+
+     incr_seq       hold sequence of the running (or last) incremental
+                    (fd_accdb_delta_t hold words).  Never 0.
+     incr_ele_total delta entries the incremental holds (entries are
+                    bump allocated: the later ones are for the next).
+     incr_hold_cnt  versions handed over by hold word (stats).
+     incr_held      bit p: partition p has a record handed over by hold
+                    word.  Compaction leaves it until DONE. */
 
   uint  snap_gen;
   uint  snap_visit;
@@ -720,7 +731,12 @@ struct fd_accdb_shmem_private {
   ulong spill_blk_fal;
   ulong spill_cnt;
   ulong keep_cnt;
+  uint  snap_incr;
+  uint  incr_seq;
+  ulong incr_ele_total;
+  ulong incr_hold_cnt;
   ulong snap_scanned  [ FD_ACCDB_PARTITION_CNT_MAX/64UL ] __attribute__((aligned(64)));
+  ulong incr_held     [ FD_ACCDB_PARTITION_CNT_MAX/64UL ] __attribute__((aligned(64)));
   ulong spill_state   [ FD_ACCDB_PARTITION_CNT_MAX ];
   uint  spill_part_cnt[ FD_ACCDB_PARTITION_CNT_MAX ];
   uint  snap_cap_sz   [ FD_ACCDB_PARTITION_CNT_MAX ];
@@ -813,6 +829,7 @@ struct fd_accdb_shmem_private {
     uint  chain_cnt;  /* power of 2 */
     uint  chain_mask; /* chain_cnt-1, contiguous runs of one bits */
     ulong ele_off;
+    ulong hold_off; /* hold words, one ulong per entry (FD_ACCDB_DELTA_HOLD) */
     ulong ele_max;
     ulong head; /* bump alloc head */
   } delta;
@@ -874,7 +891,10 @@ fd_accdb_shmem_snap_reset( fd_accdb_shmem_t * shmem ) {
   shmem->spill_blk_cnt = 0UL;
   shmem->spill_cnt     = 0UL;
   shmem->keep_cnt      = 0UL;
+  shmem->snap_incr     = 0U;
+  shmem->incr_hold_cnt = 0UL;
   memset( shmem->snap_scanned,   0, sizeof(shmem->snap_scanned)   );
+  memset( shmem->incr_held,      0, sizeof(shmem->incr_held)      );
   memset( shmem->spill_state,    0, sizeof(shmem->spill_state)    );
   memset( shmem->spill_part_cnt, 0, sizeof(shmem->spill_part_cnt) );
   memset( shmem->snap_cap_sz,    0, sizeof(shmem->snap_cap_sz)    );
@@ -887,6 +907,49 @@ static inline int
 fd_accdb_shmem_snap_is_scanned( fd_accdb_shmem_t const * shmem,
                                 ulong                    partition_idx ) {
   return (int)( ( FD_VOLATILE_CONST( shmem->snap_scanned[ partition_idx>>6 ] )>>(partition_idx&63UL) ) & 1UL );
+}
+
+/* fd_accdb_shmem_incr_held returns 1 if the running incremental reads
+   a record in partition_idx by file offset (see incr_held). */
+
+static inline int
+fd_accdb_shmem_incr_held( fd_accdb_shmem_t const * shmem,
+                          ulong                    partition_idx ) {
+  return (int)( ( FD_VOLATILE_CONST( shmem->incr_held[ partition_idx>>6 ] )>>(partition_idx&63UL) ) & 1UL );
+}
+
+static inline ulong *
+fd_accdb_shmem_delta_hold( fd_accdb_shmem_t const * shmem ) {
+  return (ulong *)( (ulong)shmem + shmem->delta.hold_off );
+}
+
+/* fd_accdb_shmem_incr_take is called by the producer of the running
+   incremental before it reads the version delta entry idx<
+   incr_ele_total holds (fd_accdb.c "Snapshot spill").  Returns the file
+   offset of the version's record if rooting freed it and handed it
+   over, else ULONG_MAX: read it from the index (fd_accdb_read_one_snap),
+   where rooting keeps it until fd_accdb_shmem_incr_emitted.  Takes an
+   entry once. */
+
+static inline ulong
+fd_accdb_shmem_incr_take( fd_accdb_shmem_t * shmem,
+                          ulong              idx ) {
+  uint  seq = FD_VOLATILE_CONST( shmem->incr_seq );
+  ulong h   = FD_ATOMIC_XCHG( fd_accdb_shmem_delta_hold( shmem )+idx, FD_ACCDB_DELTA_HOLD( seq, FD_ACCDB_DELTA_TAKEN ) );
+  if( FD_LIKELY( FD_ACCDB_DELTA_HOLD_SEQ( h )!=seq ) ) return ULONG_MAX;
+  ulong off = FD_ACCDB_DELTA_HOLD_OFF( h );
+  FD_CHECK_CRIT( off!=FD_ACCDB_DELTA_TAKEN && off!=FD_ACCDB_DELTA_EMITTED, "incremental delta entry taken twice" );
+  return off;
+}
+
+/* fd_accdb_shmem_incr_emitted tells rooting the producer is done with
+   delta entry idx (taken): it may free the version from now on. */
+
+static inline void
+fd_accdb_shmem_incr_emitted( fd_accdb_shmem_t * shmem,
+                             ulong              idx ) {
+  FD_COMPILER_MFENCE();  /* the version's reads before */
+  FD_VOLATILE( fd_accdb_shmem_delta_hold( shmem )[ idx ] ) = FD_ACCDB_DELTA_HOLD( FD_VOLATILE_CONST( shmem->incr_seq ), FD_ACCDB_DELTA_EMITTED );
 }
 
 /* fd_accdb_snap_visit sets version m's visit bit to visit (the

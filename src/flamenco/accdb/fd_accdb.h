@@ -539,6 +539,35 @@ fd_accdb_read_one_snap( fd_accdb_t *  accdb,
                         uchar *       out_data,
                         ulong *       out_data_len );
 
+/* fd_accdb_read_snap_off reads the record of pubkey at file offset
+   off, one rooting handed over to the running incremental
+   (fd_accdb_shmem_incr_take).  Returns FD_ACCDB_READ_ONE_NOCACHE_DISK.
+   Read-only joins may call it. */
+
+int
+fd_accdb_read_snap_off( fd_accdb_t *  accdb,
+                        ulong         off,
+                        uchar const * pubkey,
+                        ulong *       out_lamports,
+                        int *         out_executable,
+                        uchar *       out_owner,
+                        uchar *       out_data,
+                        ulong *       out_data_len );
+
+/* fd_accdb_snap_locate looks up the versions of the cnt pubkeys a
+   snapshot of root generation snap_gen holds, in lock-step (the cache
+   misses overlap), and sets out_key[i] to the file offset of pubkey
+   i's record, or 0 if it is not on disk yet (or not found).  A hint,
+   to order the reads by (fd_accdb_read_one_snap): it also warms the
+   lookups.  Read-only joins may call it. */
+
+void
+fd_accdb_snap_locate( fd_accdb_t *  accdb,
+                      uint          snap_gen,
+                      ulong         cnt,
+                      uchar const * pubkey,   /* cnt*32 bytes */
+                      ulong *       out_key );
+
 /* Reads owner (32 bytes) and data length without acquiring account data.
    Uses cache when available, otherwise reads only the owner from disk.
    Returns FD_ACCDB_READ_ONE_NOCACHE_*; outputs are undefined on MISS. */

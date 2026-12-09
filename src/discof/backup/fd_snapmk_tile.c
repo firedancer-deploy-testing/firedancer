@@ -1287,9 +1287,10 @@ snapmk_accdb_delta( fd_snapmk_t *       ctx,
     ctx->delta.ele_idx = __atomic_load_n( &cur->next, __ATOMIC_RELAXED );
     /* Skip accounts rooting added after the snapshot started: they
        belong to a later incremental (entries are bump allocated, so
-       they are the ones at or past the total sampled at start). */
+       they are the ones at or past the total accdb sampled at start). */
     if( FD_UNLIKELY( ele>=ctx->delta.ele_total ) ) continue;
     fd_memcpy( &batch.pubkey[ batch.cnt ], cur->pubkey, sizeof(fd_pubkey_t) );
+    batch.idx[ batch.cnt ] = (uint)ele;
     batch.cnt++;
   }
   if( FD_UNLIKELY( !batch.cnt ) ) return 0;
@@ -1561,16 +1562,11 @@ after_credit( fd_snapmk_t *       ctx,
     if( FD_UNLIKELY( !snapmk_status_cache( ctx ) ) ) {
       zip_align( ctx );
       ctx->accounts_start_time = fd_log_wallclock();
-      if( ctx->incremental ) {
-        /* Small: replay holds the root until DONE */
-        ctx->state = SNAPMK_STATE_ACCDB_DELTA;
-      } else {
-        /* Accounts are read by snapshot generation, which accdb keeps
-           while rooting moves on (fd_accdb.c "Snapshot spill"): give
-           replay its bank back */
-        snapmk_bank_release( ctx, stem );
-        ctx->state = SNAPMK_STATE_ACCDB_CACHE;
-      }
+      /* Accounts are read by snapshot generation, which accdb keeps
+         while rooting moves on (fd_accdb.c "Snapshot spill"): give
+         replay its bank back */
+      snapmk_bank_release( ctx, stem );
+      ctx->state = ctx->incremental ? SNAPMK_STATE_ACCDB_DELTA : SNAPMK_STATE_ACCDB_CACHE;
     }
     break;
   case SNAPMK_STATE_EOF_MARKER:
@@ -1848,7 +1844,7 @@ snap_start( fd_snapmk_t *                  ctx,
   if( FD_UNLIKELY( sync_ack!=FD_ACCDB_SNAPSHOT_SYNC_RUNNING ) ) {
     FD_LOG_CRIT(( "unexpected accdb snapshot sync state %lu", sync_ack ));
   }
-  FD_CHECK_CRIT( incremental || __atomic_load_n( &ctx->accdb_shmem->snap_gen, __ATOMIC_ACQUIRE )==ctx->root_gen,
+  FD_CHECK_CRIT( __atomic_load_n( &ctx->accdb_shmem->snap_gen, __ATOMIC_ACQUIRE )==ctx->root_gen,
                  "accdb keeps a different snapshot generation" );
 
   /* user might have changed available snapshots */
@@ -1924,7 +1920,7 @@ snap_start( fd_snapmk_t *                  ctx,
   ctx->delta.chain_idx = 0UL;
   ctx->delta.ele_idx   = UINT_MAX;
   ctx->delta.ele_cnt   = 0UL;
-  ctx->delta.ele_total = incremental ? __atomic_load_n( &ctx->accdb_shmem->delta.head, __ATOMIC_RELAXED ) : 0UL;
+  ctx->delta.ele_total = incremental ? __atomic_load_n( &ctx->accdb_shmem->incr_ele_total, __ATOMIC_RELAXED ) : 0UL;
 
   visited_set_null( ctx->visited_set );
 
